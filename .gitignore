@@ -1,0 +1,69 @@
+# ==========================================
+# C++ / CMake / Visual Studio / VS Code
+# ==========================================
+
+# CMake 빌드 산출물
+build/
+cmake-build-*/
+out/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+
+# 컴파일 산출물 및 바이너리
+*.o
+*.obj
+*.exe
+*.out
+*.app
+*.so
+*.dylib
+*.a
+*.lib
+*.dll
+bin/
+lib/
+
+# Visual Studio 산출물
+.vs/
+*.sln.docstates
+*.suo
+*.user
+*.userosscache
+*.sln.ide
+Debug/
+Release/
+x64/
+x86/
+ARM/
+ARM64/
+*.VC.db
+*.VC.opendb
+*.ipch
+*.log
+*.tlog
+*.idb
+*.pdb
+*.ilk
+
+# VS Code 설정
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+*.code-workspace
+
+# CLion / JetBrains
+.idea/
+
+# OS 자동 생성 파일
+.DS_Store
+Thumbs.db
+
+# 테스트 및 프로파일링 산출물
+*.gcda
+*.gcno
+*.gcov
+coverage/
