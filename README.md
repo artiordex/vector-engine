@@ -16,9 +16,9 @@ flowchart TD
     end
 
     subgraph Compute ["2. Distance Computations"]
-        DISP["Distance Dispatcher"]
-        SCALAR["Scalar Baseline Loop"]
-        AVX2["AVX2 + FMA SIMD Intrinsics<br>(8 floats / 256-bit register)"]
+        DISP["Runtime Distance Dispatcher"]
+        SCALAR["Portable Scalar Baseline"]
+        AVX2["AVX2 + FMA SIMD Intrinsics<br>(CPU/OS checked at runtime)"]
         DISP --> SCALAR
         DISP --> AVX2
     end
@@ -30,8 +30,10 @@ flowchart TD
 
     subgraph App ["4. Interfaces & Tests"]
         CLI["cve_cli (데모 실행기)"]
-        TEST["cve_tests (C++20 단위 테스트)"]
-        BENCH["cve_benchmarks (스칼라 vs AVX2 속도 비교)"]
+        TEST["cve_tests (C++ 단위 테스트)"]
+        CTEST["cve_c_api_tests (C ABI 호출 테스트)"]
+        BENCH["cve_benchmarks (거리 커널 미시 벤치마크)"]
+        SEARCH_BENCH["cve_search_benchmark (정확도/처리량 측정)"]
     end
 
     VS --> FLAT
@@ -40,7 +42,9 @@ flowchart TD
     Compute --> HNSW
     FLAT --> CLI
     FLAT --> TEST
+    FLAT --> CTEST
     FLAT --> BENCH
+    FLAT --> SEARCH_BENCH
 ```
 
 ---
@@ -49,24 +53,26 @@ flowchart TD
 
 ```
 cpp-vector-engine/
-├── CMakeLists.txt           # C++20 표준 및 AVX2/FMA 빌드 정의
-├── .gitignore               # Linux, Visual Studio, VS Code 공용 무시 설정
-├── README.md                # 프로젝트 안내 문서
-├── include/
-│   └── cve/
-│       ├── common.hpp       # 기본 타입, SearchResult, 32바이트 AlignedAllocator
-│       ├── distance.hpp     # L2, Cosine, Dot 거리 계산 인터페이스
-│       ├── vector_store.hpp # 캐시 친화적 연속 메모리 벡터 스토리지
-│       └── index_flat.hpp   # 100% 재현율 Flat 인덱스 인터페이스
+├── CMakeLists.txt           # C/C++ 빌드, 런타임 디스패치 옵션
+├── README.md
+├── include/cve/
+│   ├── c_api.h              # 버전/상태 코드가 있는 C ABI
+│   ├── common.hpp           # 타입, 검색 결과, 정렬 할당자
+│   ├── distance.hpp         # 스칼라/SIMD 거리 API
+│   ├── vector_store.hpp     # 연속 메모리 저장소
+│   └── index_flat.hpp       # 정확 검색 인덱스
 ├── src/
-│   ├── distance.cpp         # 스칼라 및 AVX2/FMA 인트린직 구현체
-│   ├── vector_store.cpp     # 정렬 메모리 할당 및 벡터 버퍼 관리
-│   ├── index_flat.cpp       # Max-heap 기반 Top-K 최근접 탐색 구현체
-│   └── main.cpp             # 768차원 1만 건 벡터 검색 데모 CLI
+│   ├── distance.cpp         # 스칼라 계산과 런타임 CPU 판별
+│   ├── distance_avx2.cpp    # AVX2/FMA 전용 커널
+│   ├── vector_store.cpp     # 검증된 단건/배치 저장
+│   ├── index_flat.cpp       # Top-K 정확 검색
+│   ├── c_api.cpp            # C ABI와 스레드 안전 핸들
+│   └── main.cpp             # 검색 데모 CLI
 ├── tests/
-│   └── test_main.cpp        # 무결성 검증 단위 테스트 스위트
+│   ├── test_main.cpp        # C++ 코어 회귀 테스트
+│   └── test_c_api.c         # C ABI 호출 테스트
 └── benchmarks/
-    └── bench_main.cpp       # 스칼라 대비 AVX2 가속 배율 측정기
+    └── bench_main.cpp      # 거리 커널 미시 벤치마크
 ```
 
 ---
@@ -80,9 +86,16 @@ cpp-vector-engine/
    - AVX2 256비트 명령어 로딩 최적화를 위한 32바이트 정렬 할당자 (`cve::AlignedAllocator`)
    - Cache Line 친화적 1차원 연속 메모리 레이아웃
 3. **SIMD 하드웨어 가속**:
-   - Intel/AMD AVX2 (`__m256`) 및 FMA (`_mm256_fmadd_ps`) 인트린직 활용
-   - 듀얼 누적기(Dual Accumulator) 및 루프 언롤링을 통한 CPU 파이프라인 포화
-4. **Visual Studio & VS Code 크로스플랫폼**:
+   - AVX2/FMA 커널만 별도 ISA 옵션으로 컴파일하고 실행 시 CPU와 OS 상태를 확인
+   - 미지원 CPU와 ARM에서는 스칼라 커널로 자동 대체
+   - 듀얼 누적기와 루프 언롤링 사용
+4. **원본/정제 데이터 추적**:
+   - 문서·청크 ID, 원본/정제 종류, content hash, embedding model, revision을 벡터에 연결
+   - 검색 결과를 문서·종류·모델 조건으로 필터링
+5. **C ABI 연동 및 병렬 검색**:
+   - ABI 버전, 상태 코드, 용량 검사, 배치 추가·검색 제공
+   - 배치 쿼리 worker 수를 지정하고 읽기 호출을 병렬 처리
+6. **Visual Studio & VS Code 크로스플랫폼**:
    - CMake 기반으로 Linux GCC/Clang 및 Windows MSVC 완벽 지원
 
 ---
@@ -110,11 +123,17 @@ cmake --build . -j$(nproc)
 
 # 2. 단위 테스트 실행
 ./cve_tests
+./cve_c_api_tests
 # 또는
 ctest --output-on-failure
 
-# 3. 스칼라 vs AVX2 속도 비교 벤치마크 실행
+# 3. 거리 커널 미시 벤치마크 실행
 ./cve_benchmarks
+
+# 4. 정확 검색 결과와 순차/병렬 처리량 측정
+./cve_search_benchmark
+# 인자 순서: 벡터 수 차원 쿼리 수 Top-K worker 수(생략 시 자동)
+./cve_search_benchmark 10000 256 128 10 4
 ```
 
 ### (3) Visual Studio (Windows)에서 열기
@@ -142,10 +161,36 @@ Visual Studio의 사용자 설정에서 아래 항목을 한 번 적용하면 VS
 
 ---
 
-## 6. 단계별 학습 로드맵
+## 6. C ABI 및 rag-vllm 연동
+
+`cve_shared`는 `include/cve/c_api.h`의 C ABI를 제공한다. `cve_abi_version()`은 ABI 버전 `1`을 반환한다. 상태 코드와 출력 용량 검사를 포함한 API를 사용하면 실패 원인과 작은 버퍼를 구분할 수 있다. 기존 단건 호환 함수도 유지한다.
+
+벡터 메타데이터는 `document_id`, `chunk_id`, 원본/정제 종류, content hash, embedding model, revision을 보관한다. 검색은 문서·종류·임베딩 모델로 필터링할 수 있다. 동일한 문서/청크/종류/모델 조합을 upsert 키로 사용하며, 문서 삭제와 벡터 ID 삭제는 tombstone으로 처리해 남은 ID를 바꾸지 않는다.
+
+`cve_index_search_batch()`는 worker 수를 `cve_index_set_worker_count()`로 지정할 수 있고, 0은 하드웨어 동시성에 맡긴다. 결과는 row-major이며 `out_counts`가 각 쿼리의 결과 수를 나타낸다. C ABI 핸들은 읽기 검색을 동시에 처리하고, 변경 작업은 잠금으로 보호한다. 핸들 파괴는 진행 중인 호출이 끝난 뒤 해야 한다. `cve_last_error()`는 같은 스레드에서 다음 C ABI 호출 전까지 유효하다.
+
+`cve_index_save()`는 벡터, 삭제 상태, 메타데이터, metric과 dimension을 버전이 있는 snapshot으로 저장하고 체크섬을 검증한다. 임시 파일에 기록한 뒤 교체한다. `cve_index_load()`는 손상·지원하지 않는 버전·잘못된 차원을 거부한다. 삭제된 ID 슬롯도 보존하므로 복구 뒤 ID가 재사용되지 않는다.
+
+거리 의미는 L2 제곱 거리, 코사인 거리 `1 - cosine_similarity`, 음수 내적이다. 영벡터가 포함된 코사인 거리는 `1.0`이다. 벡터 추가와 검색은 NaN 및 무한대 입력을 거부한다. `cve_search_benchmark`는 Flat의 독립 전체 정렬 참조와 Top-K 일치율, 단건 p50/p95 지연, 순차/병렬 배치 처리량을 측정한다.
+
+현재 인덱스는 정확한 Flat 검색이다. HNSW/ANN, GPU 검색, snapshot 자동 회전, 실제 `rag-vllm` end-to-end 처리량 측정은 아직 범위 밖이며, 서비스 배포 전 진단 워크로드로 별도 평가해야 한다.
+
+```bash
+cmake -S . -B build -DBUILD_TESTS=OFF -DBUILD_BENCHMARKS=OFF -DENABLE_AVX2=ON
+cmake --build build --target cve_shared -j2
+```
+
+기본 개발 배치는 형제 경로의 `build/libcve_shared.so`를 탐색한다. 다른 위치에서는 `CPP_VECTOR_ENGINE_LIBRARY`에 라이브러리 절대 경로를 설정한다. `cve_benchmarks`는 거리 커널의 미시 벤치마크이며 전체 검색이나 운영 환경 처리량을 나타내지 않는다.
+
+---
+
+## 7. 단계별 학습 로드맵
 
 - [x] **Step 1 (골격 구축)**: 기본 CMake 구성, AlignedAllocator, VectorStore, 스칼라/AVX2 거리 계산기, IndexFlat, 데모 CLI.
-- [ ] **Step 2 (멀티스레딩 가속)**: `std::jthread` 및 락프리 작업 큐 기반 배치 쿼리 병렬 처리.
-- [ ] **Step 3 (HNSW 인덱스 구현)**: 다층 계층형 내비게이션 그래프(Hierarchical Navigable Small World) 인덱스 구현 (ANN).
-- [ ] **Step 4 (파이썬 바인딩)**: `pybind11`을 활용하여 사내 RAG(`rag-vllm`) 파이프라인에서 직접 호출 가능한 C++ 모듈 패키징.
-- [ ] **Step 5 (GPU 가속)**: CUDA 커널을 추가하여 대규모 배치 검색 시 CPU vs GPU 속도 비교.
+- [x] **Step 2 (데이터 추적)**: 원본/정제 메타데이터, 문서 필터, content hash와 embedding model provenance.
+- [x] **Step 3 (갱신·삭제)**: upsert, 문서/ID 삭제, tombstone으로 안정 ID 유지.
+- [x] **Step 4 (snapshot)**: 버전·체크섬이 있는 저장/복구와 손상 검증.
+- [x] **Step 5 (병렬 검색과 평가)**: worker 수 설정, batch parallel search, exact Top-K 참조 벤치마크.
+- [ ] **Step 6 (HNSW 인덱스)**: 다층 계층형 내비게이션 그래프 기반 ANN 및 Flat 대비 recall 평가.
+- [ ] **Step 7 (런타임 연동 검증)**: 실제 Python 어댑터의 버전 관리와 `rag-vllm` end-to-end 처리량 검증.
+- [ ] **Step 8 (GPU 가속)**: CUDA 검색 및 CPU/GPU 측정.

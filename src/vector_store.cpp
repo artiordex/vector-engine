@@ -1,45 +1,127 @@
 #include "cve/vector_store.hpp"
-#include <stdexcept>
+
+#include <cmath>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <vector>
 
 namespace cve {
+namespace {
 
-VectorStore::VectorStore(std::size_t dimension)
-    : dimension_(dimension), count_(0) {
-    if (dimension_ == 0) {
-        throw std::invalid_argument("벡터 차원은 0보다 커야 합니다.");
+std::size_t checked_product(std::size_t left, std::size_t right, const char* message) {
+    if (right != 0 && left > std::numeric_limits<std::size_t>::max() / right) {
+        throw std::length_error(message);
     }
+    return left * right;
+}
+
+void validate_finite(const float* values, std::size_t count) {
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!std::isfinite(values[i])) {
+            throw std::invalid_argument("vector values must be finite");
+        }
+    }
+}
+
+} // namespace
+
+VectorStore::VectorStore(std::size_t dimension) : dimension_(dimension) {
+    if (dimension_ == 0) {
+        throw std::invalid_argument("vector dimension must be positive");
+    }
+    (void)checked_product(dimension_, sizeof(float), "vector dimension is too large");
 }
 
 VectorId VectorStore::add_vector(std::span<const float> vec) {
     if (vec.size() != dimension_) {
-        throw std::invalid_argument("입력 벡터 차원이 저장소 설정과 일치하지 않습니다.");
+        throw std::invalid_argument("input vector dimension does not match the store");
     }
-    return add_vector(vec.data());
+    return add_batch(vec.data(), 1);
 }
 
 VectorId VectorStore::add_vector(const float* vec_data) {
-    if (!vec_data) {
-        throw std::invalid_argument("유효하지 않은 널 포인터입니다.");
+    if (!vec_data) throw std::invalid_argument("vector pointer must not be null");
+    return add_batch(vec_data, 1);
+}
+
+void VectorStore::set_vector(VectorId id, std::span<const float> vec) {
+    if (static_cast<std::size_t>(id) >= count_) {
+        throw std::out_of_range("vector ID does not exist");
+    }
+    if (vec.size() != dimension_) {
+        throw std::invalid_argument("input vector dimension does not match the store");
+    }
+    validate_finite(vec.data(), vec.size());
+    float* destination = data_.data() + static_cast<std::size_t>(id) * dimension_;
+    std::memmove(destination, vec.data(), dimension_ * sizeof(float));
+}
+
+VectorId VectorStore::add_batch(const float* batch_data, std::size_t n_vectors) {
+    if (n_vectors == 0) {
+        return count_ <= std::numeric_limits<VectorId>::max()
+            ? static_cast<VectorId>(count_)
+            : std::numeric_limits<VectorId>::max();
+    }
+    if (!batch_data) throw std::invalid_argument("batch data pointer must not be null");
+
+    constexpr std::uint64_t id_limit =
+        static_cast<std::uint64_t>(std::numeric_limits<VectorId>::max()) + 1ULL;
+    constexpr std::uint64_t size_limit =
+        static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max());
+    constexpr std::uint64_t max_count = id_limit < size_limit ? id_limit : size_limit;
+    if (static_cast<std::uint64_t>(count_) > max_count ||
+        static_cast<std::uint64_t>(n_vectors) > max_count - static_cast<std::uint64_t>(count_)) {
+        throw std::length_error("vector ID capacity exhausted");
     }
 
-    std::size_t old_size = data_.size();
-    data_.resize(old_size + dimension_);
-    std::memcpy(data_.data() + old_size, vec_data, dimension_ * sizeof(float));
+    const std::size_t value_count = checked_product(
+        n_vectors, dimension_, "batch vector element count is too large");
+    const std::size_t input_bytes = checked_product(
+        value_count, sizeof(float), "batch vector byte size is too large");
+    if (value_count > data_.max_size() - data_.size()) {
+        throw std::length_error("vector store capacity exceeded");
+    }
+    validate_finite(batch_data, value_count);
 
-    VectorId new_id = static_cast<VectorId>(count_++);
-    return new_id;
+    // Preserve a batch that aliases this store across resize/reallocation.
+    std::vector<float> staged;
+    if (!data_.empty()) {
+        const auto source = reinterpret_cast<std::uintptr_t>(batch_data);
+        const auto store = reinterpret_cast<std::uintptr_t>(data_.data());
+        const std::size_t store_bytes = data_.size() * sizeof(float);
+        if (input_bytes > std::numeric_limits<std::uintptr_t>::max() - source ||
+            store_bytes > std::numeric_limits<std::uintptr_t>::max() - store) {
+            throw std::length_error("vector address range overflow");
+        }
+        const auto source_end = source + input_bytes;
+        const auto store_end = store + store_bytes;
+        if (source < store_end && source_end > store) {
+            staged.assign(batch_data, batch_data + value_count);
+            batch_data = staged.data();
+        }
+    }
+
+    const std::size_t first_id = count_;
+    const std::size_t old_elements = data_.size();
+    data_.resize(old_elements + value_count);
+    std::memcpy(data_.data() + old_elements, batch_data, input_bytes);
+    count_ += n_vectors;
+    return static_cast<VectorId>(first_id);
 }
 
 const float* VectorStore::get_vector(VectorId id) const noexcept {
-    if (id >= count_) {
-        return nullptr;
-    }
-    return data_.data() + (static_cast<std::size_t>(id) * dimension_);
+    if (static_cast<std::size_t>(id) >= count_) return nullptr;
+    return data_.data() + static_cast<std::size_t>(id) * dimension_;
 }
 
 void VectorStore::reserve(std::size_t capacity) {
-    data_.reserve(capacity * dimension_);
+    const std::size_t elements = checked_product(
+        capacity, dimension_, "requested vector store capacity is too large");
+    if (elements > data_.max_size()) {
+        throw std::length_error("requested vector store capacity exceeds allocator limits");
+    }
+    data_.reserve(elements);
 }
 
 void VectorStore::clear() noexcept {

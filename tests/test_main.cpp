@@ -2,6 +2,10 @@
 #include <vector>
 #include <cmath>
 #include <cassert>
+#include <limits>
+#include <filesystem>
+#include <algorithm>
+#include <stdexcept>
 #include <string>
 #include "cve/distance.hpp"
 #include "cve/vector_store.hpp"
@@ -31,6 +35,15 @@ static int g_pass_count = 0;
     } \
 } while(0)
 
+#define EXPECT_THROWS(expression) do { \
+    g_test_count++; \
+    bool threw = false; \
+    try { (void)(expression); } catch (const std::exception&) { threw = true; } \
+    if (threw) ++g_pass_count; \
+    else std::cerr << "  [FAIL] expected exception: " << #expression \
+                   << " (Line: " << __LINE__ << ")\n"; \
+} while(0)
+
 void test_distance_metrics() {
     std::cout << "[TEST] 거리 계산 지표 검증...\n";
 
@@ -44,14 +57,19 @@ void test_distance_metrics() {
     EXPECT_NEAR(cve::compute_l2_sq_scalar(a.data(), c.data(), a.size()), expected_sq, 1e-4f);
 
 #if defined(CVE_ENABLE_AVX2)
-    // AVX2와 스칼라 결과 일치성
-    float l2_scalar = cve::compute_l2_sq_scalar(a.data(), c.data(), a.size());
-    float l2_avx2 = cve::compute_l2_sq_avx2(a.data(), c.data(), a.size());
-    EXPECT_NEAR(l2_scalar, l2_avx2, 1e-4f);
+    if (cve::avx2_runtime_supported()) {
+        const float l2_scalar = cve::compute_l2_sq_scalar(a.data(), c.data(), a.size());
+        const float l2_avx2 = cve::compute_l2_sq_avx2(a.data(), c.data(), a.size());
+        EXPECT_NEAR(l2_scalar, l2_avx2, 1e-4f);
 
-    float dot_scalar = cve::compute_dot_scalar(a.data(), c.data(), a.size());
-    float dot_avx2 = cve::compute_dot_avx2(a.data(), c.data(), a.size());
-    EXPECT_NEAR(dot_scalar, dot_avx2, 1e-4f);
+        const float dot_scalar = cve::compute_dot_scalar(a.data(), c.data(), a.size());
+        const float dot_avx2 = cve::compute_dot_avx2(a.data(), c.data(), a.size());
+        EXPECT_NEAR(dot_scalar, dot_avx2, 1e-4f);
+
+        const float cosine_scalar = cve::compute_cosine_scalar(a.data(), a.data(), a.size());
+        const float cosine_avx2 = cve::compute_cosine_avx2(a.data(), a.data(), a.size());
+        EXPECT_NEAR(cosine_scalar, cosine_avx2, 1e-4f);
+    }
 #endif
 
     // 2. 코사인 거리
@@ -61,12 +79,16 @@ void test_distance_metrics() {
     // 반대 방향 벡터의 코사인 거리 = 2.0
     std::vector<float> neg_a = {-1.0f, -2.0f, -3.0f, -4.0f, -5.0f, -6.0f, -7.0f, -8.0f, -9.0f};
     EXPECT_NEAR(cve::compute_cosine_scalar(a.data(), neg_a.data(), a.size()), 2.0f, 1e-4f);
+    EXPECT_NEAR(cve::compute_cosine_scalar(c.data(), a.data(), a.size()), 1.0f, 1e-6f);
+    EXPECT_NEAR(cve::compute_distance(cve::MetricType::L2, a.data(), c.data(), a.size()),
+                expected_sq, 1e-4f);
 }
 
 void test_vector_store() {
     std::cout << "[TEST] VectorStore 저장 및 조회 무결성 검증...\n";
     constexpr std::size_t dim = 4;
     cve::VectorStore store(dim);
+    EXPECT_THROWS(cve::VectorStore(std::numeric_limits<std::size_t>::max()));
 
     EXPECT_TRUE(store.empty());
     EXPECT_TRUE(store.size() == 0);
@@ -96,6 +118,20 @@ void test_vector_store() {
         EXPECT_NEAR(ptr0[i], v0[i], 1e-6f);
         EXPECT_NEAR(ptr1[i], v1[i], 1e-6f);
     }
+
+    // Adding from the store itself remains valid even if the backing buffer moves.
+    const auto self_copy_id = store.add_vector(store.get_vector(0));
+    EXPECT_TRUE(self_copy_id == 2 && store.size() == 3);
+    const std::vector<float> batch = {9.0f, 10.0f, 11.0f, 12.0f,
+                                      13.0f, 14.0f, 15.0f, 16.0f};
+    const auto first_batch_id = store.add_batch(batch.data(), 2);
+    EXPECT_TRUE(first_batch_id == 3 && store.size() == 5);
+    const auto before_invalid_batch = store.size();
+    const float bad_batch[] = {1.0f, 2.0f, 3.0f, 4.0f,
+                               5.0f, std::numeric_limits<float>::quiet_NaN(), 7.0f, 8.0f};
+    EXPECT_THROWS(store.add_batch(bad_batch, 2));
+    EXPECT_TRUE(store.size() == before_invalid_batch);
+    EXPECT_THROWS(store.add_vector(std::span<const float>(bad_batch, dim)));
 }
 
 void test_index_flat() {
@@ -127,6 +163,91 @@ void test_index_flat() {
     // 결과 오름차순(점수 증가 순) 검증
     EXPECT_TRUE(results[0].score <= results[1].score);
     EXPECT_TRUE(results[1].score <= results[2].score);
+
+    cve::IndexFlat tied(2, cve::MetricType::L2);
+    const float same[] = {1.0f, 1.0f};
+    tied.add(same);
+    tied.add(same);
+    const auto tied_results = tied.search(same, 2);
+    EXPECT_TRUE(tied_results[0].id == 0 && tied_results[1].id == 1);
+
+    const float invalid[] = {0.0f, std::numeric_limits<float>::infinity()};
+    EXPECT_THROWS(tied.add(invalid));
+    EXPECT_THROWS(tied.search(invalid, 1));
+    EXPECT_TRUE(tied.size() == 2);
+    EXPECT_THROWS(cve::IndexFlat(2, static_cast<cve::MetricType>(99)));
+}
+
+
+void test_metadata_delete_persistence_and_parallel_batch() {
+    std::cout << "[TEST] 메타데이터, 삭제, snapshot 및 병렬 배치 검증...\n";
+    cve::IndexFlat index(2, cve::MetricType::L2);
+    const float original[] = {0.0f, 0.0f};
+    const float cleaned[] = {0.25f, 0.0f};
+    const float alternate_model[] = {0.5f, 0.0f};
+    const float other_document[] = {10.0f, 0.0f};
+
+    cve::VectorMetadata source_meta{"doc-a", "chunk-1", cve::DataKind::Original,
+                                    "sha-original", "embed-v1", 1};
+    cve::VectorMetadata clean_meta{"doc-a", "chunk-1", cve::DataKind::Cleaned,
+                                   "sha-clean", "embed-v1", 1};
+    cve::VectorMetadata model_meta{"doc-a", "chunk-1", cve::DataKind::Original,
+                                   "sha-original", "embed-v2", 1};
+    cve::VectorMetadata other_meta{"doc-b", "chunk-9", cve::DataKind::Original,
+                                   "sha-b", "embed-v1", 7};
+
+    const auto source_id = index.add(original, source_meta);
+    const auto clean_id = index.add(cleaned, clean_meta);
+    const auto model_id = index.add(alternate_model, model_meta);
+    const auto other_id = index.add(other_document, other_meta);
+    EXPECT_TRUE(source_id == 0 && clean_id == 1 && model_id == 2 && other_id == 3);
+
+    cve::SearchFilter source_filter;
+    source_filter.document_id = "doc-a";
+    source_filter.data_kind = cve::DataKind::Original;
+    source_filter.embedding_model = "embed-v1";
+    const float query[] = {0.0f, 0.0f};
+    auto filtered = index.search(query, 10, source_filter);
+    EXPECT_TRUE(filtered.size() == 1 && filtered[0].id == source_id);
+
+    source_meta.revision = 2;
+    const float source_updated[] = {0.1f, 0.0f};
+    EXPECT_TRUE(index.upsert(source_updated, source_meta) == source_id);
+    EXPECT_TRUE(index.metadata(source_id)->revision == 2);
+    EXPECT_TRUE(index.remove(clean_id));
+    EXPECT_TRUE(!index.remove(clean_id));
+    EXPECT_TRUE(index.size() == 3 && index.slots() == 4);
+
+    const auto snapshot = std::filesystem::temp_directory_path() / "cve_vector_engine_roundtrip.idx";
+    std::error_code ignored;
+    std::filesystem::remove(snapshot, ignored);
+    index.save(snapshot);
+    auto restored = cve::IndexFlat::load(snapshot);
+    EXPECT_TRUE(restored.size() == 3 && restored.slots() == 4);
+    EXPECT_TRUE(restored.metadata(source_id) != nullptr);
+    EXPECT_TRUE(restored.metadata(source_id)->content_hash == "sha-original");
+    EXPECT_TRUE(restored.metadata(clean_id) == nullptr);
+    auto restored_filtered = restored.search(query, 10, source_filter);
+    EXPECT_TRUE(restored_filtered.size() == 1 && restored_filtered[0].id == source_id);
+
+    const auto recreated_clean_id = restored.upsert(cleaned, clean_meta);
+    EXPECT_TRUE(recreated_clean_id == 4); // Removed IDs are not reused.
+    EXPECT_TRUE(restored.remove_document("doc-a") == 3);
+    EXPECT_TRUE(restored.size() == 1);
+
+    const float queries[] = {0.0f, 0.0f, 10.0f, 0.0f, 9.0f, 0.0f};
+    cve::SearchFilter document_filter;
+    document_filter.document_id = "doc-b";
+    const auto sequential = index.search_batch(queries, 3, 2, document_filter, 1);
+    const auto parallel = index.search_batch(queries, 3, 2, document_filter, 3);
+    EXPECT_TRUE(sequential.size() == parallel.size());
+    for (std::size_t row = 0; row < sequential.size(); ++row) {
+        EXPECT_TRUE(sequential[row].size() == parallel[row].size());
+        EXPECT_TRUE(!parallel[row].empty() && parallel[row][0].id == other_id);
+    }
+
+    std::filesystem::remove(snapshot, ignored);
+    EXPECT_THROWS(cve::IndexFlat::load(snapshot));
 }
 
 int main() {
@@ -137,6 +258,7 @@ int main() {
     test_distance_metrics();
     test_vector_store();
     test_index_flat();
+    test_metadata_delete_persistence_and_parallel_batch();
 
     std::cout << "----------------------------------------\n";
     std::cout << "결과: 총 " << g_test_count << "개 중 "
