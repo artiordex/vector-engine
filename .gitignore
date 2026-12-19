@@ -23,6 +23,9 @@ Makefile
 *.lib
 *.dll
 bin/
+# Cargo 실행 파일의 Rust 원본은 빌드 산출물에서 제외함
+!rust/src/bin/
+!rust/src/bin/*.rs
 lib/
 
 # Visual Studio 산출물

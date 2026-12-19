@@ -1,196 +1,182 @@
-# cpp-vector-engine
+<!--
+=============================================================================
+파일명: README.md
+경로: README.md
+목적: 숫자 세 쌍으로 벡터 검색 원리를 설명하고 C++과 Rust에서 실행하는 방법을 안내함
+작성자: AI전략팀
+작성일: 2026-10-01
+수정일: 2026-12-19
+=============================================================================
+-->
 
-고성능 모던 C++20 기반 벡터 유사도 검색 및 인덱싱 엔진 실습 프로젝트임.
+# <img src="assets/brand/vector-engine.svg" alt="" width="36" height="36"> vector-engine
 
----
+**숫자 배열을 저장하고, 기준 배열과 가까운 순서로 ID와 점수를 돌려주는 검색 엔진임**
 
-## 1. 프로젝트 개요
+문서 검색에서는 외부 모델이 문장이나 문서 조각을 숫자 배열로 바꾸는 작업을 먼저 수행함
+이 과정을 **임베딩**이라고 하며, 엔진은 이미 만들어진 배열을 받아 비교함
+아래 예제는 직접 정한 숫자만 사용하므로 모델을 설치할 필요가 없음
 
-대규모 임베딩 벡터에 대한 고속 코사인/내적/유클리디안 유사도 계산 및 최근접 이웃(K-NN) 탐색을 수행하는 C++20 엔진임.  
-사내 RAG 파이프라인의 검색 엔진 하부 구조를 직접 구현하며 모던 C++ 언어 스펙, 캐시 친화적 메모리 정렬, CPU SIMD(AVX2/FMA) 인트린직, 향후 HNSW 인덱싱까지 단계별로 체득할 수 있도록 설계됨.
+## Agent
 
-```mermaid
-flowchart TD
-    subgraph Storage ["1. Vector Storage"]
-        VS["VectorStore<br>(32-Byte Aligned Contiguous Memory)"]
-    end
+- Owner = vector-engine · C++·Rust 벡터 검색
+- I/O = 후보 벡터·질의·범위 → 순위·점수·근거
+- Start = `cmake -S . -B build/demo && cmake --build build/demo`
+- Verify = `ctest --test-dir build/demo --output-on-failure`
+- Why only = 선택 · WSL `kproject docs vector-engine` · 미설치 시 계약+코드
 
-    subgraph Compute ["2. Distance Computations"]
-        DISP["Runtime Distance Dispatcher"]
-        SCALAR["Portable Scalar Baseline"]
-        AVX2["AVX2 + FMA SIMD Intrinsics<br>(CPU/OS checked at runtime)"]
-        DISP --> SCALAR
-        DISP --> AVX2
-    end
+## Human
 
-    subgraph Index ["3. Indexing Strategies"]
-        FLAT["IndexFlat (Exact Search Baseline)"]
-        HNSW["IndexHNSW (Graph-based ANN - 구현 예정)"]
-    end
+[규칙](AGENTS.md) · [목표](GOAL.md) · [스킬](SKILLS.md)
 
-    subgraph App ["4. Interfaces & Tests"]
-        CLI["cve_cli (데모 실행기)"]
-        TEST["cve_tests (C++ 단위 테스트)"]
-        CTEST["cve_c_api_tests (C ABI 호출 테스트)"]
-        BENCH["cve_benchmarks (거리 커널 미시 벤치마크)"]
-        SEARCH_BENCH["cve_search_benchmark (정확도/처리량 측정)"]
-    end
+## 숫자 두 개로 검색해 보기
 
-    VS --> FLAT
-    VS --> HNSW
-    Compute --> FLAT
-    Compute --> HNSW
-    FLAT --> CLI
-    FLAT --> TEST
-    FLAT --> CTEST
-    FLAT --> BENCH
-    FLAT --> SEARCH_BENCH
+`[1, 0]`처럼 숫자를 순서대로 묶은 것이 **벡터**임
+숫자가 두 개이므로 **2차원**이고, 찾고 싶은 기준 벡터를 **질의**라고 함
+
+질의 `[1, 0]`을 오른쪽 화살표로 생각하고 세 벡터의 방향을 비교함
+
+| 저장된 ID | 벡터 | 질의와의 관계 | 코사인 거리 |
+|---:|---|---|---:|
+| 0 | `[1, 0]` | 오른쪽으로 같은 방향임 | 0 |
+| 1 | `[0, 1]` | 위쪽으로 직각을 이룸 | 1 |
+| 2 | `[-1, 0]` | 왼쪽으로 정반대 방향임 | 2 |
+
+`top_k`는 결과를 최대 몇 개까지 받을지 정하는 값임
+`top_k = 2`라면 거리가 작은 **ID 0과 ID 1**을 차례로 반환함
+질의를 `[-1, 0]`으로 바꾸면 **ID 2와 ID 1**이 나오는지 직접 확인할 수 있음
+
+```cpp
+#include "cve/index_flat.hpp"
+#include <iostream>
+
+int main() {
+    cve::IndexFlat index(2, cve::MetricType::Cosine);
+    const float rows[] = {1, 0,  0, 1,  -1, 0};
+    index.add_batch(rows, 3);  // 숫자 두 개씩 묶은 벡터 세 개를 넣음
+    const float query[] = {1, 0};
+    for (const auto& hit : index.search(query, 2)) {
+        std::cout << hit.id << ' ' << hit.score << '\n';
+    }
+}
 ```
 
----
+[Rust에서도 같은 예제 실행하기](rust/README.md) · [검색 함수의 입력과 반환값](include/cve/index_flat.hpp)
 
-## 2. 디렉터리 구조
+## Linux와 WSL에서 실행하기
 
-```
-cpp-vector-engine/
-├── CMakeLists.txt           # C/C++ 빌드, 런타임 디스패치 옵션
-├── README.md
-├── include/cve/
-│   ├── c_api.h              # 버전/상태 코드가 있는 C ABI
-│   ├── common.hpp           # 타입, 검색 결과, 정렬 할당자
-│   ├── distance.hpp         # 스칼라/SIMD 거리 API
-│   ├── vector_store.hpp     # 연속 메모리 저장소
-│   └── index_flat.hpp       # 정확 검색 인덱스
-├── src/
-│   ├── distance.cpp         # 스칼라 계산과 런타임 CPU 판별
-│   ├── distance_avx2.cpp    # AVX2/FMA 전용 커널
-│   ├── vector_store.cpp     # 검증된 단건/배치 저장
-│   ├── index_flat.cpp       # Top-K 정확 검색
-│   ├── c_api.cpp            # C ABI와 스레드 안전 핸들
-│   └── main.cpp             # 검색 데모 CLI
-├── tests/
-│   ├── test_main.cpp        # C++ 코어 회귀 테스트
-│   └── test_c_api.c         # C ABI 호출 테스트
-└── benchmarks/
-    └── bench_main.cpp      # 거리 커널 미시 벤치마크
-```
-
----
-
-## 3. 핵심 기술 요소
-
-1. **모던 C++20**:
-   - `std::span`을 통한 안전한 메모리 뷰 전달 및 복사 오버헤드 제거
-   - `constexpr`, 강타입 `enum class`, 스마트 메모리 관리(RAII)
-2. **하드웨어 친화적 메모리 정렬**:
-   - AVX2 256비트 명령어 로딩 최적화를 위한 32바이트 정렬 할당자 (`cve::AlignedAllocator`)
-   - Cache Line 친화적 1차원 연속 메모리 레이아웃
-3. **SIMD 하드웨어 가속**:
-   - AVX2/FMA 커널만 별도 ISA 옵션으로 컴파일하고 실행 시 CPU와 OS 상태를 확인
-   - 미지원 CPU와 ARM에서는 스칼라 커널로 자동 대체
-   - 듀얼 누적기와 루프 언롤링 사용
-4. **원본/정제 데이터 추적**:
-   - 문서·청크 ID, 원본/정제 종류, content hash, embedding model, revision을 벡터에 연결
-   - 검색 결과를 문서·종류·모델 조건으로 필터링
-5. **C ABI 연동 및 병렬 검색**:
-   - ABI 버전, 상태 코드, 용량 검사, 배치 추가·검색 제공
-   - 배치 쿼리 worker 수를 지정하고 읽기 호출을 병렬 처리
-6. **Visual Studio & VS Code 크로스플랫폼**:
-   - CMake 기반으로 Linux GCC/Clang 및 Windows MSVC 완벽 지원
-
----
-
-## 4. 빌드 및 실행 방법
-
-### (1) CMake 빌드 (Linux / WSL)
+CMake 3.20 이상과 C11, C++20을 지원하는 컴파일러가 필요함
+저장소 최상위 폴더에서 아래 명령을 실행함
 
 ```bash
-cd cpp-vector-engine
-mkdir -p build && cd build
-
-# CMake 구성 (C++20, Release 모드, AVX2 활성화)
-cmake -DCMAKE_BUILD_TYPE=Release ..
-
-# 전체 빌드
-cmake --build . -j$(nproc)
+cmake -S . -B build/demo -DCMAKE_BUILD_TYPE=Release
+cmake --build build/demo -j 2
+ctest --test-dir build/demo --output-on-failure
 ```
 
-### (2) 실행 방법
+위 C++ 예제를 `build/demo/search.cpp`로 저장한 뒤 다음 명령으로 실행함
+각 줄은 ID와 거리이며 `0 0` 다음에 `1 1`이 출력되면 정상임
 
 ```bash
-# 1. 메인 데모 실행 (1만 건 768차원 벡터 검색)
-./cve_cli
-
-# 2. 단위 테스트 실행
-./cve_tests
-./cve_c_api_tests
-# 또는
-ctest --output-on-failure
-
-# 3. 거리 커널 미시 벤치마크 실행
-./cve_benchmarks
-
-# 4. 정확 검색 결과와 순차/병렬 처리량 측정
-./cve_search_benchmark
-# 인자 순서: 벡터 수 차원 쿼리 수 Top-K worker 수(생략 시 자동)
-./cve_search_benchmark 10000 256 128 10 4
+c++ -std=c++20 -Iinclude build/demo/search.cpp build/demo/libcve_core.a -pthread -o build/demo/search
+./build/demo/search
 ```
 
-### (3) Visual Studio (Windows)에서 열기
-1. Visual Studio 실행 후 `폴더 열기(Open Folder)` 선택
-2. `cpp-vector-engine` 폴더 지정
-3. 대상 시스템을 `Local Machine`, 프리셋을 `x64 Debug (MSVC)`로 선택
-4. 시작 항목에서 `cve_cli`를 선택하고 F5 또는 Ctrl+F5로 실행
+바로 실행할 수 있는 [기본 데모](src/main.cpp)도 포함함
+`./build/demo/cve_cli`는 768차원 벡터 1만 개를 생성해 가장 가까운 5개를 출력함
+768은 이 데모에서 정한 값이며 실제 차원은 사용하는 모델에 따라 달라짐
 
-## 5. Visual Studio를 VS Code처럼 맞추기
+## 점수 읽는 법
 
-프로젝트 루트에서 다음 명령으로 Visual Studio에서 폴더를 엽니다.
+모든 방식에서 **점수가 작을수록 앞에 오며**, 동점이면 작은 ID를 먼저 반환함
+
+| C++ 기준 | 계산 방법 | `[1, 0]`과 `[0, 1]`의 점수 |
+|---|---|---:|
+| `L2` 기본값 | 좌표별 차이를 제곱해 더함 제곱근은 생략함 | `(1-0)² + (0-1)² = 2` |
+| `Cosine` | 1에서 두 벡터의 방향이 얼마나 같은지 나타내는 코사인 유사도를 뺌 | `1 - 0 = 1` |
+| `InnerProduct` | 같은 위치의 숫자를 곱해 더한 뒤 부호를 바꿈 | `-(1×0 + 0×1) = 0` |
+
+- `[1, 0]`과 `[2, 0]`은 방향이 같아 코사인 거리는 0이고 제곱 거리는 1임
+- 모든 숫자가 0인 벡터는 방향이 없으므로 엔진에서 코사인 거리를 1로 정함
+- 색인에 넣는 벡터와 질의는 차원이 같아야 하며 `NaN`과 무한대는 거부함
+
+## 코드 따라 읽기
+
+| 순서 | 파일과 함수 | 확인할 내용 |
+|---|---|---|
+| 1 | [vector_store.cpp](src/vector_store.cpp) · `add_batch` | 배열에 벡터를 나란히 저장함 ID에 차원을 곱하면 해당 행의 시작 위치가 됨 |
+| 2 | [index_flat.cpp](src/index_flat.cpp) · `search` | 삭제한 행과 필터에 맞지 않는 행을 건너뛰고 나머지를 전부 비교함 |
+| 3 | [distance.cpp](src/distance.cpp) · `compute_distance` | 거리 기준에 맞춰 점수를 계산함 지원하는 환경에서는 [AVX2와 FMA](src/distance_avx2.cpp)로 여러 숫자를 함께 계산함 |
+| 4 | [common.hpp](include/cve/common.hpp) · `SearchResult` | 점수와 ID로 순위를 정함 `search`는 가장 가까운 k개만 보관하고 순서대로 반환함 |
+| 5 | [index_flat.cpp](src/index_flat.cpp) · `search_batch` | 여러 질의를 스레드에 나눠 맡기고 결과를 원래 질의 순서에 맞춰 반환함 |
+
+`IndexFlat`은 조건에 맞는 모든 벡터를 비교하는 방식임
+후보가 k개 차면 현재 후보 중 순위가 가장 낮은 항목과 새 항목만 비교하면 됨
+이를 위해 **최대 힙**이라는 자료구조를 사용하며, 힙의 맨 위에는 교체할 후보가 있음
+
+### 문서 수정과 삭제
+
+- 문서 정보인 `VectorMetadata`에 문서 ID, 조각 ID, 원본·정제본 구분, 모델 이름, 내용 해시, 버전 번호를 담음
+- `add`는 문서와 조각 ID를 함께 지정하거나 함께 비워 둠 두 ID를 지정한 경우 같은 문서·조각·종류·모델 조합을 중복으로 넣을 수 없음
+- `upsert`는 두 ID가 필수임 같은 조합이 있으면 ID를 유지하고 내용을 교체함 최신 버전인지는 호출자가 확인함
+- 행 수를 알면 `IndexFlat::reserve(예상_전체_행_수)`로 벡터와 메타데이터 공간을 미리 확보함 모를 때는 공간이 부족해질 때마다 묶음으로 늘림 예약해도 문서 수와 ID는 바뀌지 않음
+- `remove(1)`은 ID 1을 검색에서 제외함 위 세 행에서 실행하면 `size()`는 2이고 삭제한 자리까지 세는 `slots()`는 3임 다음 ID는 3임
+- `save`는 삭제한 벡터와 문서 정보까지 파일에 보존함 `load`는 파일 버전과 손상 여부를 검사하고 삭제 상태와 ID를 그대로 복원함
+
+## 다른 앱에서 사용하기
+
+| 사용처 | 연결 방법 |
+|---|---|
+| C++ | CMake의 `cve_core`를 연결하고 `cve::IndexFlat`을 사용함 |
+| Rust | [Rust 사용 안내](rust/README.md)에 따라 `Index`를 사용함 빌드할 때 C++ 엔진도 함께 포함함 |
+| C와 Python | `cve_shared`를 불러 [C 함수](include/cve/c_api.h)를 호출함 `cve_abi_version()`으로 호출 규격 버전 1을 확인함 |
+| `kproject` | `feature-rank`는 특성 번호로, `embedding-rank`는 이미 계산한 벡터로 후보의 순위를 정함 |
+
+`local-vllm`은 기본적으로 형제 폴더인 `vector-engine/build`에서 공유 라이브러리를 찾음
+위 예제처럼 다른 위치에 빌드했다면 Linux에서 다음과 같이 절대 경로를 지정한 셸에서 앱을 시작함
 
 ```bash
-vs .
+export CPP_VECTOR_ENGINE_LIBRARY="$PWD/build/demo/libcve_shared.so"
 ```
 
-Visual Studio의 사용자 설정에서 아래 항목을 한 번 적용하면 VS Code와 비슷한 편집 흐름으로 사용할 수 있습니다.
+공유 라이브러리만 필요하면 `cmake --build build/demo --target cve_shared -j 2`를 사용함
+C에서 호출할 때는 상태 코드를 먼저 확인함 오류 설명은 같은 스레드의 다음 호출 전에 `cve_last_error()`로 읽어야 함
+같은 핸들로 여러 검색을 실행할 수 있고 모든 호출이 끝난 뒤 `cve_index_destroy`로 해제함
 
-1. **다크 테마**: `Tools > Theme > Dark`
-2. **VS Code 키맵**: `Tools > Options > Environment > Keyboard`에서 키보드 매핑을 `Visual Studio Code`로 선택
-3. **에디터 글꼴**: `Tools > Options > Environment > Fonts and Colors`에서 `Text Editor` 글꼴을 `Fira Code`, 크기를 `14`로 지정
-4. **화면 배치**: `Solution Explorer`를 왼쪽에, `Error List`와 `Output`을 아래에 배치하고 불필요한 창은 자동 숨김으로 전환
-
-프로젝트의 `.editorconfig`와 `.clang-format`은 C++ 들여쓰기와 포맷 규칙을 공유합니다. CMake 설정에서는 `Tools > Options > CMake > General`에서 `CMakePresets.json`을 사용하도록 켜고 폴더를 다시 열어 주세요. 기본 디버그 프리셋은 `x64 Debug (MSVC)`입니다. Visual Studio Installer에서 `.vsconfig`를 가져오면 C++ 및 CMake 구성 요소를 맞출 수 있습니다.
-
----
-
-## 6. C ABI 및 rag-vllm 연동
-
-`cve_shared`는 `include/cve/c_api.h`의 C ABI를 제공한다. `cve_abi_version()`은 ABI 버전 `1`을 반환한다. 상태 코드와 출력 용량 검사를 포함한 API를 사용하면 실패 원인과 작은 버퍼를 구분할 수 있다. 기존 단건 호환 함수도 유지한다.
-
-벡터 메타데이터는 `document_id`, `chunk_id`, 원본/정제 종류, content hash, embedding model, revision을 보관한다. 검색은 문서·종류·임베딩 모델로 필터링할 수 있다. 동일한 문서/청크/종류/모델 조합을 upsert 키로 사용하며, 문서 삭제와 벡터 ID 삭제는 tombstone으로 처리해 남은 ID를 바꾸지 않는다.
-
-`cve_index_search_batch()`는 worker 수를 `cve_index_set_worker_count()`로 지정할 수 있고, 0은 하드웨어 동시성에 맡긴다. 결과는 row-major이며 `out_counts`가 각 쿼리의 결과 수를 나타낸다. C ABI 핸들은 읽기 검색을 동시에 처리하고, 변경 작업은 잠금으로 보호한다. 핸들 파괴는 진행 중인 호출이 끝난 뒤 해야 한다. `cve_last_error()`는 같은 스레드에서 다음 C ABI 호출 전까지 유효하다.
-
-`cve_index_save()`는 벡터, 삭제 상태, 메타데이터, metric과 dimension을 버전이 있는 snapshot으로 저장하고 체크섬을 검증한다. 임시 파일에 기록한 뒤 교체한다. `cve_index_load()`는 손상·지원하지 않는 버전·잘못된 차원을 거부한다. 삭제된 ID 슬롯도 보존하므로 복구 뒤 ID가 재사용되지 않는다.
-
-거리 의미는 L2 제곱 거리, 코사인 거리 `1 - cosine_similarity`, 음수 내적이다. 영벡터가 포함된 코사인 거리는 `1.0`이다. 벡터 추가와 검색은 NaN 및 무한대 입력을 거부한다. `cve_search_benchmark`는 Flat의 독립 전체 정렬 참조와 Top-K 일치율, 단건 p50/p95 지연, 순차/병렬 배치 처리량을 측정한다.
-
-현재 인덱스는 정확한 Flat 검색이다. HNSW/ANN, GPU 검색, snapshot 자동 회전, 실제 `rag-vllm` end-to-end 처리량 측정은 아직 범위 밖이며, 서비스 배포 전 진단 워크로드로 별도 평가해야 한다.
+<details>
+<summary>성능 측정과 향후 개발 범위</summary>
 
 ```bash
-cmake -S . -B build -DBUILD_TESTS=OFF -DBUILD_BENCHMARKS=OFF -DENABLE_AVX2=ON
-cmake --build build --target cve_shared -j2
+./build/demo/cve_benchmarks
+./build/demo/cve_search_benchmark 10000 256 128 10 4
 ```
 
-기본 개발 배치는 형제 경로의 `build/libcve_shared.so`를 탐색한다. 다른 위치에서는 `CPP_VECTOR_ENGINE_LIBRARY`에 라이브러리 절대 경로를 설정한다. `cve_benchmarks`는 거리 커널의 미시 벤치마크이며 전체 검색이나 운영 환경 처리량을 나타내지 않는다.
+첫 명령은 거리 계산 시간만 비교함
+둘째 명령의 인자는 순서대로 벡터 수, 차원, 질의 수, 최대 결과 수, 스레드 수임
+전체 정렬과 결과가 일치하는지 먼저 확인하고 초당 질의 수와 지연 시간을 비교함
+`p95`는 질의의 약 95%가 해당 시간 이내에 끝났다는 의미임
 
----
+CPU와 운영체제가 가속 기능을 지원하지 않으면 한 좌표씩 계산함
+기본 계산만 빌드하려면 CMake 구성 명령에 `-DENABLE_AVX2=OFF`를 추가함
+기본값은 CPU에서 모든 행과 비교하는 방식임 [Rust 실행 옵션](rust/README.md#점수와-근사-검색)에서 HNSW로 비교할 후보를 줄이거나 후보 그래프에 INT8을 사용할 수 있음 소량의 자료는 그래프를 만드는 비용이 더 클 수 있음
+C 호출에서 허용된 ID 목록이 있으면 `cve_index_search_subset`에 오름차순으로 중복 없이 전달함 빈 목록에는 결과가 없으며 범위를 벗어나거나 중복된 ID는 오류로 처리함 local-vllm의 C++ 저장소는 프로젝트·부서·등급·품질·문서 조건을 먼저 적용함 예전 라이브러리는 전수 검색 후 같은 목록과 대조함
 
-## 7. 단계별 학습 로드맵
+GPU 선택은 Toolkit의 `kproject similar`에서 PyTorch로 처리함 C++ 라이브러리 자체는 CPU에서 실행함 실제 `local-vllm`의 운영 자료로 검색 품질과 전체 처리량을 평가하는 작업은 남아 있음
 
-- [x] **Step 1 (골격 구축)**: 기본 CMake 구성, AlignedAllocator, VectorStore, 스칼라/AVX2 거리 계산기, IndexFlat, 데모 CLI.
-- [x] **Step 2 (데이터 추적)**: 원본/정제 메타데이터, 문서 필터, content hash와 embedding model provenance.
-- [x] **Step 3 (갱신·삭제)**: upsert, 문서/ID 삭제, tombstone으로 안정 ID 유지.
-- [x] **Step 4 (snapshot)**: 버전·체크섬이 있는 저장/복구와 손상 검증.
-- [x] **Step 5 (병렬 검색과 평가)**: worker 수 설정, batch parallel search, exact Top-K 참조 벤치마크.
-- [ ] **Step 6 (HNSW 인덱스)**: 다층 계층형 내비게이션 그래프 기반 ANN 및 Flat 대비 recall 평가.
-- [ ] **Step 7 (런타임 연동 검증)**: 실제 Python 어댑터의 버전 관리와 `rag-vllm` end-to-end 처리량 검증.
-- [ ] **Step 8 (GPU 가속)**: CUDA 검색 및 CPU/GPU 측정.
+</details>
+
+<details>
+<summary>Windows에서 Visual Studio로 실행하기</summary>
+
+1. Visual Studio Installer에서 [.vsconfig](.vsconfig)를 가져와 C++과 CMake 구성 요소를 준비함
+2. `폴더 열기`로 저장소를 열고 `Local Machine`과 [x64 Debug (MSVC)](CMakePresets.json)를 선택함
+3. 시작 항목을 `cve_cli`로 지정한 뒤 F5 또는 Ctrl+F5로 실행함
+
+프리셋이 보이지 않으면 `Tools > Options > CMake > General`에서 `CMakePresets.json` 사용을 켜고 폴더를 다시 열어 확인함
+`vs` 명령을 등록한 환경에서는 `vs .`로도 열 수 있음
+
+VS Code와 비슷한 편집 환경을 원하면 `Tools > Theme > Dark`와 `Tools > Options > Environment > Keyboard`의 `Visual Studio Code` 키 설정을 선택함
+`Fonts and Colors`에서 `Text Editor` 글꼴을 `Fira Code` 14로 설정하고 왼쪽에 `Solution Explorer`, 아래에 `Error List`와 `Output`을 배치함
+공통 편집 규칙은 [.editorconfig](.editorconfig)와 [.clang-format](.clang-format)을 사용함
+
+</details>

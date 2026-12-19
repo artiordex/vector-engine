@@ -1,15 +1,27 @@
+// =============================================================================
+// 파일명: index_flat.cpp
+// 경로: src/index_flat.cpp
+// 목적: 검색할 벡터를 관리하고 가까운 순서로 찾으며 색인을 저장하고 복원함
+// 작성자: AI전략팀
+// 작성일: 2026-10-01
+// 수정일: 2026-12-18
+// =============================================================================
+
 #include "cve/index_flat.hpp"
 #include "cve/distance.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <exception>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <stdexcept>
@@ -42,7 +54,19 @@ std::uint64_t maximum_slots() noexcept {
     return std::min(id_slots, size_slots);
 }
 
-std::string temporary_suffix() {
+// 한 행마다 기존 배열 전체를 복사하지 않도록 공간이 부족할 때만 약 1.5배로 늘림
+// 두 배열의 할당을 벡터 저장보다 먼저 끝내야 메모리 부족으로 행과 ID가 어긋나지 않음
+template <typename T>
+void reserve_rows(std::vector<T>& rows, std::size_t needed) {
+    const auto current = rows.capacity();
+    if (needed <= current) return;
+    const auto limit = std::min(rows.max_size(), static_cast<std::size_t>(maximum_slots()));
+    if (needed > limit) throw std::length_error("index capacity exceeded");
+    const auto extra = std::min(limit - current, std::max<std::size_t>(8, current / 2));
+    rows.reserve(std::max(needed, current + extra));
+}
+
+std::filesystem::path temporary_name(char prefix) {
     static std::atomic<std::uint64_t> sequence{0};
 #if defined(_WIN32)
     const auto process_id = static_cast<std::uint64_t>(GetCurrentProcessId());
@@ -51,8 +75,11 @@ std::string temporary_suffix() {
 #endif
     const auto ticks = static_cast<std::uint64_t>(
         std::chrono::steady_clock::now().time_since_epoch().count());
-    return ".tmp." + std::to_string(process_id) + "." + std::to_string(ticks) +
-           "." + std::to_string(sequence.fetch_add(1, std::memory_order_relaxed));
+    const auto number = ticks + process_id + sequence.fetch_add(1, std::memory_order_relaxed);
+    char name[13];
+    std::snprintf(name, sizeof(name), "%c%07lx.tmp", prefix,
+                  static_cast<unsigned long>(number & 0x0fffffff));
+    return name;
 }
 
 bool valid_metric(MetricType metric) noexcept {
@@ -168,7 +195,7 @@ void replace_file(const std::filesystem::path& source, const std::filesystem::pa
 #endif
 }
 
-} // namespace
+} // 내부 함수 영역 끝
 
 static_assert(std::is_nothrow_move_constructible_v<VectorMetadata>);
 static_assert(std::is_nothrow_move_assignable_v<VectorMetadata>);
@@ -177,6 +204,13 @@ static_assert(std::numeric_limits<float>::is_iec559);
 IndexFlat::IndexFlat(std::size_t dimension, MetricType metric)
     : dimension_(dimension), metric_(metric), store_(dimension) {
     if (!valid_metric(metric_)) throw std::invalid_argument("unknown distance metric");
+}
+
+void IndexFlat::reserve(std::size_t total_slots) {
+    if (total_slots > maximum_slots()) throw std::length_error("vector ID capacity exhausted");
+    store_.reserve(total_slots);
+    metadata_.reserve(total_slots);
+    active_.reserve(total_slots);
 }
 
 void IndexFlat::validate_metadata(const VectorMetadata& metadata) const {
@@ -205,6 +239,7 @@ std::string IndexFlat::identity_key(const VectorMetadata& metadata) const {
     }
     key.reserve(metadata.document_id.size() + metadata.chunk_id.size() +
                 metadata.embedding_model.size() + 3);
+    // 문자열 안에 허용하지 않는 NUL로 항목을 나눠서 문서와 조각 이름의 경계가 섞이지 않게 함
     key.push_back(static_cast<char>(metadata.data_kind));
     key.append(metadata.document_id);
     key.push_back('\0');
@@ -229,8 +264,8 @@ VectorId IndexFlat::add(std::span<const float> vec, VectorMetadata metadata) {
     }
 
     const std::size_t slot = store_.size();
-    metadata_.reserve(slot + 1);
-    active_.reserve(slot + 1);
+    reserve_rows(metadata_, slot + 1);
+    reserve_rows(active_, slot + 1);
     auto identity = identity_to_id_.end();
     if (!key.empty()) identity = identity_to_id_.emplace(key, static_cast<VectorId>(slot)).first;
     try {
@@ -273,8 +308,8 @@ void IndexFlat::add_batch(const float* batch_data, std::size_t n_vectors) {
     if (static_cast<std::uint64_t>(new_size) > maximum_slots()) {
         throw std::length_error("vector ID capacity exhausted");
     }
-    metadata_.reserve(new_size);
-    active_.reserve(new_size);
+    reserve_rows(metadata_, new_size);
+    reserve_rows(active_, new_size);
     store_.add_batch(batch_data, n_vectors);
     metadata_.resize(new_size);
     active_.resize(new_size, 1);
@@ -310,12 +345,13 @@ void IndexFlat::add_batch(const float* batch_data, std::size_t n_vectors,
         keys.push_back(std::move(key));
     }
 
-    metadata_.reserve(new_size);
-    active_.reserve(new_size);
+    reserve_rows(metadata_, new_size);
+    reserve_rows(active_, new_size);
     if (batch_keys.size() > std::numeric_limits<std::size_t>::max() - identity_to_id_.size()) {
         throw std::length_error("metadata index capacity exceeded");
     }
     identity_to_id_.reserve(identity_to_id_.size() + batch_keys.size());
+    // 벡터 저장에 실패하면 이번에 등록한 문서 정보만 되돌릴 수 있도록 위치를 기록함
     std::vector<decltype(identity_to_id_)::iterator> inserted_entries;
     inserted_entries.reserve(batch_keys.size());
     try {
@@ -339,14 +375,12 @@ void IndexFlat::add_batch(const float* batch_data, std::size_t n_vectors,
 
 bool IndexFlat::remove(VectorId id) {
     if (static_cast<std::size_t>(id) >= active_.size() || active_[id] == 0) return false;
+    // 문서가 연결된 행은 추가할 때 쓴 키로 바로 찾음 키 생성에 실패해도 삭제 상태는 그대로임
+    const auto key = identity_key(metadata_[id]);
+    if (!key.empty()) identity_to_id_.erase(key);
+    // 행을 당겨 채우면 뒤의 ID가 다른 벡터를 가리키므로 삭제 표시만 남김
     active_[id] = 0;
     --live_count_;
-    for (auto it = identity_to_id_.begin(); it != identity_to_id_.end(); ++it) {
-        if (it->second == id) {
-            identity_to_id_.erase(it);
-            break;
-        }
-    }
     return true;
 }
 
@@ -406,9 +440,17 @@ std::vector<SearchResult> IndexFlat::search(const float* query, std::size_t top_
     if (top_k == 0 || live_count_ == 0) return results;
 
     const std::size_t actual_k = std::min(top_k, live_count_);
+    // 최대 힙의 맨 위에는 지금까지 고른 후보 중 순위가 가장 낮은 항목이 있음
+    // 후보가 k개 찼을 때는 그 항목보다 가까운 벡터나 동점인 작은 ID만 받아들임
     std::priority_queue<SearchResult> max_heap;
     const float* raw = store_.raw_data();
-    for (std::size_t i = 0; i < active_.size(); ++i) {
+    const auto count = filter.allowed_ids ? filter.allowed_ids->size() : active_.size();
+    for (std::size_t pos = 0; pos < count; ++pos) {
+        const auto i = filter.allowed_ids ? (*filter.allowed_ids)[pos] : pos;
+        if (i >= active_.size() ||
+            (filter.allowed_ids && pos && (*filter.allowed_ids)[pos - 1] >= i)) {
+            throw std::invalid_argument("allowed ids must be strictly increasing and in range");
+        }
         if (active_[i] == 0 || !matches_filter(static_cast<VectorId>(i), filter)) continue;
         const float score = compute_distance(metric_, query, raw + i * dimension_, dimension_);
         if (!std::isfinite(score)) {
@@ -422,6 +464,7 @@ std::vector<SearchResult> IndexFlat::search(const float* query, std::size_t top_
         }
     }
 
+    // 순위가 낮은 항목부터 나오므로 뒤에서부터 채우면 가장 가까운 벡터가 첫 번째가 됨
     results.resize(max_heap.size());
     for (std::size_t i = max_heap.size(); i > 0; --i) {
         results[i - 1] = max_heap.top();
@@ -450,6 +493,7 @@ std::vector<std::vector<SearchResult>> IndexFlat::search_batch(
         return results;
     }
 
+    // 스레드마다 서로 다른 행 번호를 받아 그 자리에 결과를 써서 먼저 끝난 순서와 관계없이 입력 순서를 유지함
     std::atomic<std::size_t> next_row{0};
     std::atomic<bool> failed{false};
     std::exception_ptr failure;
@@ -473,6 +517,7 @@ std::vector<std::vector<SearchResult>> IndexFlat::search_batch(
             }
         });
     }
+    // 모든 스레드가 결과 쓰기를 마친 뒤 첫 오류를 호출자에게 전달함
     for (auto& worker : workers) worker.join();
     if (failure) std::rethrow_exception(failure);
     return results;
@@ -487,6 +532,7 @@ void IndexFlat::save(const std::filesystem::path& path) const {
     append_u64(bytes, static_cast<std::uint64_t>(store_.size()));
 
     for (std::size_t i = 0; i < store_.size(); ++i) {
+        // 행 번호가 곧 ID이므로 삭제한 행도 상태와 데이터를 함께 기록함
         append_u8(bytes, active_[i]);
         const float* vector = store_.get_vector(static_cast<VectorId>(i));
         for (std::size_t d = 0; d < dimension_; ++d) {
@@ -502,20 +548,39 @@ void IndexFlat::save(const std::filesystem::path& path) const {
     }
     append_u64(bytes, checksum(bytes.data(), bytes.size()));
 
-    std::filesystem::path temporary = path;
-    temporary += temporary_suffix();
+    const auto parent = path.parent_path();
+    const auto filename = path.filename().native();
+    // Windows에서 공백과 대소문자를 무시하더라도 원본과 구분되도록 임시 파일의 첫 숫자를 다르게 정함
+    // 짧은 파일 이름 형식인 8.3에도 맞도록 길이를 제한함
+    const auto first = filename.find_first_not_of(' ');
+    const char prefix = first != filename.npos && filename[first] == '0' ? '1' : '0';
+    std::filesystem::path temporary;
+    std::FILE* stream = nullptr;
+    for (int attempt = 0; attempt < 128; ++attempt) {
+        temporary = parent / temporary_name(prefix);
+#if defined(_WIN32)
+        const int open_error = _wfopen_s(&stream, temporary.c_str(), L"wbx");
+#else
+        stream = std::fopen(temporary.c_str(), "wbx");
+        const int open_error = stream ? 0 : errno;
+#endif
+        if (open_error != EEXIST) break;
+    }
+    if (!stream) throw std::runtime_error("unable to open temporary index snapshot");
+
     try {
-        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-        if (!output) throw std::runtime_error("unable to open temporary index snapshot");
+        const auto close = [](std::FILE* file) { std::fclose(file); };
+        std::unique_ptr<std::FILE, decltype(close)> output(stream, close);
         if (bytes.size() > static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max())) {
             throw std::length_error("index snapshot is too large to write");
         }
-        output.write(reinterpret_cast<const char*>(bytes.data()),
-                     static_cast<std::streamsize>(bytes.size()));
-        output.flush();
-        if (!output) throw std::runtime_error("failed while writing index snapshot");
-        output.close();
-        if (!output) throw std::runtime_error("failed while closing index snapshot");
+        if (std::fwrite(bytes.data(), 1, bytes.size(), output.get()) != bytes.size() ||
+            std::fflush(output.get()) != 0) {
+            throw std::runtime_error("failed while writing index snapshot");
+        }
+        if (std::fclose(output.release()) != 0) {
+            throw std::runtime_error("failed while closing index snapshot");
+        }
         replace_file(temporary, path);
     } catch (...) {
         std::error_code ignored;
@@ -526,14 +591,20 @@ void IndexFlat::save(const std::filesystem::path& path) const {
 
 IndexFlat IndexFlat::load(const std::filesystem::path& path) {
     if (path.empty()) throw std::invalid_argument("snapshot path must not be empty");
-    const auto file_size = std::filesystem::file_size(path);
+    // 경로와 파일 종류를 먼저 검사함 읽는 동안 다른 파일로 교체될 수 있어 크기와 내용은 한 번 연 파일에서 함께 읽음
+    (void)std::filesystem::file_size(path);
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input) throw std::runtime_error("unable to open index snapshot");
+    const std::streamoff end = input.tellg();
+    if (end < 0) throw std::runtime_error("failed while reading index snapshot");
+    const auto file_size = static_cast<std::uintmax_t>(end);
     if (file_size > std::numeric_limits<std::size_t>::max() ||
         file_size > static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max())) {
         throw std::length_error("index snapshot is too large to load");
     }
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(file_size));
-    std::ifstream input(path, std::ios::binary);
-    if (!input) throw std::runtime_error("unable to open index snapshot");
+    input.seekg(0);
+    if (!input) throw std::runtime_error("failed while reading index snapshot");
     if (!bytes.empty()) {
         input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         if (!input) throw std::runtime_error("failed while reading index snapshot");
@@ -542,7 +613,7 @@ IndexFlat IndexFlat::load(const std::filesystem::path& path) {
         throw std::runtime_error("index snapshot is too short");
     }
 
-    // The stored checksum is the final little-endian uint64.
+    // 마지막 8바이트에는 손상 여부를 확인할 값이 작은 자릿수부터 저장되어 있음
     const std::size_t checksum_position = bytes.size() - 8;
     std::uint64_t saved_checksum = 0;
     for (unsigned shift = 0; shift < 64; shift += 8) {
@@ -610,4 +681,4 @@ IndexFlat IndexFlat::load(const std::filesystem::path& path) {
     return index;
 }
 
-} // namespace cve
+} // cve 이름 공간 끝

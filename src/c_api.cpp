@@ -1,3 +1,12 @@
+// =============================================================================
+// 파일명: c_api.cpp
+// 경로: src/c_api.cpp
+// 목적: C++ 검색 결과와 오류를 C에서 읽을 수 있는 형태로 변환함
+// 작성자: AI전략팀
+// 작성일: 2026-10-02
+// 수정일: 2026-12-18
+// =============================================================================
+
 #include "cve/c_api.h"
 
 #include "cve/index_flat.hpp"
@@ -27,10 +36,12 @@ struct IndexHandle {
 
     cve::IndexFlat index;
     const std::size_t dimension;
-    std::size_t worker_count{0}; // 0 selects hardware_concurrency.
+    std::size_t worker_count{0}; // 0이면 동시에 처리할 스레드 수를 자동으로 정함
+    // 검색끼리는 동시에 읽을 수 있고 데이터가 바뀌는 동안에는 다른 접근을 막음
     mutable std::shared_mutex mutex;
 };
 
+// 다른 스레드에서 호출해도 이 스레드의 오류 내용이 바뀌지 않도록 분리함
 thread_local std::string last_error;
 
 void clear_error() noexcept { last_error.clear(); }
@@ -111,7 +122,8 @@ bool checked_multiply(std::size_t left, std::size_t right, std::size_t& product)
 cve_status search_one(
     void* handle, const float* query, size_t dimension, size_t top_k,
     const cve_search_filter* filter, uint32_t* out_ids, float* out_distances,
-    size_t output_capacity, size_t* out_count) {
+    size_t output_capacity, size_t* out_count,
+    std::optional<std::span<const uint32_t>> allowed = std::nullopt) {
     clear_error();
     if (!query || !out_count) {
         set_error("query and out_count are required");
@@ -124,7 +136,8 @@ cve_status search_one(
             set_error("query dimension does not match the index");
             return CVE_STATUS_DIMENSION_MISMATCH;
         }
-        const cve::SearchFilter cpp_filter = to_cpp_filter(filter);
+        auto cpp_filter = to_cpp_filter(filter);
+        cpp_filter.allowed_ids = allowed;
         std::shared_lock lock(index_handle->mutex);
         const auto results = index_handle->index.search(
             std::span<const float>(query, dimension), top_k, cpp_filter);
@@ -173,6 +186,7 @@ cve_status search_batch(
         std::shared_lock lock(index_handle->mutex);
         const auto rows = index_handle->index.search_batch(
             queries, n_queries, top_k, cpp_filter, index_handle->worker_count);
+        // 모든 질의에 같은 필터를 쓰므로 한 행의 실제 결과 수만큼씩 건너뛰면 다음 행이 시작함
         const std::size_t stride = rows.empty() ? 0 : rows.front().size();
         std::size_t required = 0;
         if (!checked_multiply(n_queries, stride, required)) {
@@ -204,7 +218,7 @@ cve_status search_batch(
     }
 }
 
-} // namespace
+} // 내부 함수 영역 끝
 
 extern "C" {
 
@@ -484,6 +498,7 @@ cve_status cve_index_get_metadata(
             set_error("vector metadata was not found");
             return CVE_STATUS_NOT_FOUND;
         }
+        // 일부 문자열만 복사되는 일이 없도록 네 곳의 공간을 모두 확인한 다음 복사함
         set_required(out_metadata->document_id, metadata->document_id);
         set_required(out_metadata->chunk_id, metadata->chunk_id);
         set_required(out_metadata->content_hash, metadata->content_hash);
@@ -514,6 +529,19 @@ cve_status cve_index_search_ex(
     size_t* out_count) {
     return search_one(handle, query, dimension, top_k, nullptr, out_ids,
                       out_distances, output_capacity, out_count);
+}
+
+cve_status cve_index_search_subset(
+    void* handle, const float* query, size_t dimension, size_t top_k,
+    const uint32_t* allowed_ids, size_t allowed_count, uint32_t* out_ids,
+    float* out_distances, size_t output_capacity, size_t* out_count) {
+    if (!allowed_ids && allowed_count) {
+        if (out_count) *out_count = 0;
+        set_error("missing candidate ids");
+        return CVE_STATUS_INVALID_ARGUMENT;
+    }
+    return search_one(handle, query, dimension, top_k, nullptr, out_ids, out_distances,
+                      output_capacity, out_count, std::span<const uint32_t>(allowed_ids, allowed_count));
 }
 
 cve_status cve_index_search_filtered(
@@ -593,4 +621,4 @@ size_t cve_index_size(void* handle) {
 
 const char* cve_last_error(void) { return last_error.c_str(); }
 
-} // extern "C"
+} // C 인터페이스 끝

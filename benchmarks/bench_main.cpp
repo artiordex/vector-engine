@@ -1,3 +1,12 @@
+// =============================================================================
+// 파일명: bench_main.cpp
+// 경로: benchmarks/bench_main.cpp
+// 목적: 좌표를 하나씩 계산할 때와 CPU로 묶어서 계산할 때의 시간을 비교함
+// 작성자: AI전략팀
+// 작성일: 2026-10-01
+// 수정일: 2026-12-17
+// =============================================================================
+
 #include <iostream>
 #include <vector>
 #include <random>
@@ -27,7 +36,7 @@ int main() {
         b[i] = dist(rng);
     }
 
-    // 1. L2 거리 스칼라 vs AVX2
+    // 같은 벡터 쌍으로 두 방식의 제곱 거리 계산 시간을 비교함
     std::cout << "[1] L2 (유클리디안 거리 제곱) 벤치마크\n";
 
     float l2_scalar_checksum = 0.0f;
@@ -62,7 +71,7 @@ int main() {
     volatile float l2_checksum_sink = l2_scalar_checksum + l2_avx2_checksum;
     (void)l2_checksum_sink;
 
-    // 2. 내적 (Dot Product) 스칼라 vs AVX2
+    // 같은 입력으로 두 방식의 내적 계산 시간을 비교함
     std::cout << "[2] 내적 (Dot Product) 벤치마크\n";
 
     float dot_scalar_checksum = 0.0f;
@@ -77,12 +86,12 @@ int main() {
 
 #if defined(CVE_ENABLE_AVX2)
     if (cve::avx2_runtime_supported()) {
-        t2 = std::chrono::high_resolution_clock::now();
+        const auto t2 = std::chrono::high_resolution_clock::now();
         for (std::size_t i = 0; i < ITERS; ++i) {
             const std::size_t offset = (i % PAIR_COUNT) * DIM;
             dot_avx2_checksum += cve::compute_dot_avx2(a.data() + offset, b.data() + offset, DIM);
         }
-        t3 = std::chrono::high_resolution_clock::now();
+        const auto t3 = std::chrono::high_resolution_clock::now();
         const double ms_dot_avx2 = std::chrono::duration<double, std::milli>(t3 - t2).count();
         std::cout << "    - 스칼라 (Scalar) : " << std::fixed << std::setprecision(2) << ms_dot_scalar << " ms\n";
         std::cout << "    - AVX2 + FMA      : " << std::fixed << std::setprecision(2) << ms_dot_avx2 << " ms\n";

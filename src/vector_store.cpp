@@ -1,3 +1,12 @@
+// =============================================================================
+// 파일명: vector_store.cpp
+// 경로: src/vector_store.cpp
+// 목적: 벡터의 크기와 값을 검사하고 각 행을 연속된 메모리에 저장함
+// 작성자: AI전략팀
+// 작성일: 2026-10-01
+// 수정일: 2026-12-17
+// =============================================================================
+
 #include "cve/vector_store.hpp"
 
 #include <cmath>
@@ -10,6 +19,7 @@ namespace cve {
 namespace {
 
 std::size_t checked_product(std::size_t left, std::size_t right, const char* message) {
+    // 곱한 뒤에는 큰 값이 작은 값으로 바뀔 수 있어 최대 크기를 먼저 나눠 확인함
     if (right != 0 && left > std::numeric_limits<std::size_t>::max() / right) {
         throw std::length_error(message);
     }
@@ -24,7 +34,7 @@ void validate_finite(const float* values, std::size_t count) {
     }
 }
 
-} // namespace
+} // 내부 함수 영역 끝
 
 VectorStore::VectorStore(std::size_t dimension) : dimension_(dimension) {
     if (dimension_ == 0) {
@@ -54,6 +64,7 @@ void VectorStore::set_vector(VectorId id, std::span<const float> vec) {
     }
     validate_finite(vec.data(), vec.size());
     float* destination = data_.data() + static_cast<std::size_t>(id) * dimension_;
+    // 기존 행을 입력으로 받을 때 읽는 곳과 쓰는 곳이 겹칠 수 있어 memmove로 복사함
     std::memmove(destination, vec.data(), dimension_ * sizeof(float));
 }
 
@@ -84,7 +95,7 @@ VectorId VectorStore::add_batch(const float* batch_data, std::size_t n_vectors) 
     }
     validate_finite(batch_data, value_count);
 
-    // Preserve a batch that aliases this store across resize/reallocation.
+    // 저장소에 있는 행을 다시 추가할 때는 배열을 늘리면 원래 주소가 무효가 될 수 있어 먼저 복사함
     std::vector<float> staged;
     if (!data_.empty()) {
         const auto source = reinterpret_cast<std::uintptr_t>(batch_data);
@@ -129,4 +140,4 @@ void VectorStore::clear() noexcept {
     count_ = 0;
 }
 
-} // namespace cve
+} // cve 이름 공간 끝

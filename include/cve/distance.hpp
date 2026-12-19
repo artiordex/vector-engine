@@ -1,3 +1,12 @@
+// =============================================================================
+// 파일명: distance.hpp
+// 경로: include/cve/distance.hpp
+// 목적: 두 벡터의 거리를 계산하는 함수와 CPU 가속 조건을 설명함
+// 작성자: AI전략팀
+// 작성일: 2026-10-01
+// 수정일: 2026-12-17
+// =============================================================================
+
 #pragma once
 
 #include <cstddef>
@@ -5,21 +14,26 @@
 
 namespace cve {
 
+/// 두 배열에서 각각 dim개를 읽어 좌표 차이의 제곱을 모두 더함
 float compute_l2_sq_scalar(const float* a, const float* b, std::size_t dim) noexcept;
+/// 같은 위치의 두 값을 곱해 더한 내적을 그대로 반환함
 float compute_dot_scalar(const float* a, const float* b, std::size_t dim) noexcept;
+/// 두 벡터의 방향을 비교함 한쪽이라도 길이가 0이면 거리 1을 반환함
 float compute_cosine_scalar(const float* a, const float* b, std::size_t dim) noexcept;
 
 #if defined(CVE_ENABLE_AVX2)
-// Direct AVX2 calls require avx2_runtime_supported() to be true.
+// 아래 세 함수는 위와 같은 값을 여러 좌표씩 계산함
+// 직접 호출하기 전에 avx2_runtime_supported()가 참인지 확인해야 함
 float compute_l2_sq_avx2(const float* a, const float* b, std::size_t dim) noexcept;
 float compute_dot_avx2(const float* a, const float* b, std::size_t dim) noexcept;
 float compute_cosine_avx2(const float* a, const float* b, std::size_t dim) noexcept;
 #endif
 
+/// 현재 빌드와 CPU, 운영체제가 모두 AVX2와 FMA를 지원하는지 확인함
 [[nodiscard]] bool avx2_runtime_supported() noexcept;
 
-// Uses AVX2/FMA only when compiled in and supported by the current CPU/OS.
-// Throws std::invalid_argument for a null input or unknown metric.
+/// a와 b의 앞 dim개를 비교해 검색 점수를 반환함 가속할 수 없으면 한 좌표씩 계산함
+/// 내적은 여기서 부호를 바꿈 빈 포인터나 정의되지 않은 지표에는 invalid_argument 예외를 발생시킴
 float compute_distance(MetricType metric, const float* a, const float* b, std::size_t dim);
 
-} // namespace cve
+} // cve 이름 공간 끝

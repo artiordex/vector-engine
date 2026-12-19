@@ -1,0 +1,17 @@
+<!--
+파일명: vector-engine.svg
+경로: vector-engine/assets/brand/vector-engine.svg
+목적: 벡터 방향과 가까운 점 탐색을 표시하는 vector-engine 로고임
+작성자: AI전략팀
+작성일: 2026-12-19
+수정일: 2026-12-19
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="vector-engine">
+  <title>vector-engine</title>
+  <rect width="64" height="64" rx="14" fill="#066D71"/>
+  <path fill="none" stroke="#fff" stroke-width="6" stroke-linejoin="round" d="m15 17 14 31 20-31"/>
+  <path fill="#85FFDB" d="M37 14 55 9l2 19z"/>
+  <circle cx="15" cy="17" r="6.4" fill="#fff"/>
+  <circle cx="29" cy="48" r="8" fill="#85FFDB"/>
+  <circle cx="29" cy="48" r="3.2" fill="#066D71"/>
+</svg>

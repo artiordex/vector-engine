@@ -1,3 +1,12 @@
+// =============================================================================
+// 파일명: distance.cpp
+// 경로: src/distance.cpp
+// 목적: 두 벡터의 점수를 계산하고 실행 환경에 맞는 계산 방식을 선택함
+// 작성자: AI전략팀
+// 작성일: 2026-10-01
+// 수정일: 2026-12-17
+// =============================================================================
+
 #include "cve/distance.hpp"
 
 #include <cmath>
@@ -33,8 +42,10 @@ float compute_cosine_scalar(const float* a, const float* b, std::size_t dim) noe
         norm_a += a[i] * a[i];
         norm_b += b[i] * b[i];
     }
+    // 길이가 0이면 방향을 정할 수 없어 이 엔진에서는 코사인 거리를 1로 처리함
     if (norm_a <= 0.0f || norm_b <= 0.0f) return 1.0f;
     float similarity = dot / (std::sqrt(norm_a) * std::sqrt(norm_b));
+    // 반올림 오차로 유사도가 -1에서 1 사이를 벗어나지 않도록 조정함
     if (similarity > 1.0f) similarity = 1.0f;
     if (similarity < -1.0f) similarity = -1.0f;
     return 1.0f - similarity;
@@ -51,6 +62,7 @@ bool avx2_runtime_supported() noexcept {
         if ((registers[2] & (osxsave_bit | avx_bit | fma_bit)) != (osxsave_bit | avx_bit | fma_bit)) {
             return false;
         }
+        // 운영체제가 벡터 연산에 쓰는 XMM과 YMM 레지스터 상태를 모두 보존하는지 확인함
         if ((_xgetbv(0) & 0x6) != 0x6) return false;
         __cpuidex(registers, 7, 0);
         constexpr int avx2_bit = 1 << 5;
@@ -82,6 +94,7 @@ float compute_distance(MetricType metric, const float* a, const float* b, std::s
 #endif
             return compute_cosine_scalar(a, b, dim);
         case MetricType::InnerProduct:
+            // 내적이 클수록 먼저 나오도록 부호를 바꿔 다른 거리와 같은 오름차순으로 정렬함
 #if defined(CVE_ENABLE_AVX2)
             if (use_avx2) return -compute_dot_avx2(a, b, dim);
 #endif
@@ -90,4 +103,4 @@ float compute_distance(MetricType metric, const float* a, const float* b, std::s
     throw std::invalid_argument("unknown distance metric");
 }
 
-} // namespace cve
+} // cve 이름 공간 끝

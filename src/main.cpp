@@ -1,3 +1,12 @@
+// =============================================================================
+// 파일명: main.cpp
+// 경로: src/main.cpp
+// 목적: 예제 벡터에서 가장 가까운 5개를 찾고 평균 검색 시간을 출력함
+// 작성자: AI전략팀
+// 작성일: 2026-10-01
+// 수정일: 2026-12-17
+// =============================================================================
+
 #include <iostream>
 #include <vector>
 #include <random>
@@ -6,7 +15,7 @@
 #include "cve/index_flat.hpp"
 #include "cve/distance.hpp"
 
-// 랜덤 단위 벡터 생성 함수
+// 무작위 숫자를 뽑아 벡터의 길이가 1이 되도록 같은 수로 나눔
 std::vector<float> generate_random_vector(std::size_t dim, std::mt19937& rng) {
     std::normal_distribution<float> dist(0.0f, 1.0f);
     std::vector<float> vec(dim);
@@ -26,11 +35,11 @@ std::vector<float> generate_random_vector(std::size_t dim, std::mt19937& rng) {
 
 int main() {
     std::cout << "====================================================\n";
-    std::cout << "  cpp-vector-engine: 고속 C++20 벡터 검색 엔진 데모\n";
+    std::cout << "  vector-engine: 고속 C++20 벡터 검색 엔진 데모\n";
     std::cout << "====================================================\n\n";
 
-    constexpr std::size_t DIMENSION = 768;    // 현대 임베딩 모델 표준 차원
-    constexpr std::size_t NUM_VECTORS = 10000; // 1만 개 벡터
+    constexpr std::size_t DIMENSION = 768;    // 예제에서 한 벡터에 담는 숫자 개수임 실제 값은 모델마다 다름
+    constexpr std::size_t NUM_VECTORS = 10000; // 검색할 벡터 수임
     constexpr std::size_t TOP_K = 5;
 
     std::cout << "[1] 인덱스 초기화 중...\n";
@@ -39,8 +48,9 @@ int main() {
     std::cout << "    - 거리 지표: 코사인 거리 (Cosine Distance)\n";
 
     cve::IndexFlat index(DIMENSION, cve::MetricType::Cosine);
+    index.reserve(NUM_VECTORS);
 
-    std::mt19937 rng(42); // 재현 가능한 고정 시드
+    std::mt19937 rng(42); // 실행할 때마다 같은 입력을 만들도록 시작값을 고정함
 
     std::cout << "\n[2] 데이터셋 생성 및 인덱스 적재 중...\n";
     auto t_start_build = std::chrono::high_resolution_clock::now();
@@ -55,7 +65,7 @@ int main() {
     std::cout << "\n[3] 쿼리 벡터 탐색 실행 (Top-" << TOP_K << ")...\n";
     auto query_vec = generate_random_vector(DIMENSION, rng);
 
-    // 검색 성능 측정 (100회 반복 평균)
+    // 같은 질의를 100회 검색해 한 번에 걸린 평균 시간을 마이크로초 단위로 구함
     constexpr int NUM_QUERIES = 100;
     auto t_start_search = std::chrono::high_resolution_clock::now();
     std::vector<cve::SearchResult> results;

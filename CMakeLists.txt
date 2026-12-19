@@ -1,5 +1,14 @@
+# =============================================================================
+# 파일명: CMakeLists.txt
+# 경로: CMakeLists.txt
+# 목적: C와 C++ 검색 엔진, 실행 예제, 성능 측정 프로그램과 테스트를 빌드함
+# 작성자: AI전략팀
+# 작성일: 2026-10-01
+# 수정일: 2026-12-17
+# =============================================================================
+
 cmake_minimum_required(VERSION 3.20)
-project(cpp-vector-engine
+project(vector-engine
     VERSION 0.1.0
     DESCRIPTION "High-performance C++20 Vector Search & Similarity Engine"
     LANGUAGES C CXX
@@ -35,6 +44,7 @@ set(CVE_SOURCES
     src/index_flat.cpp
 )
 
+# 가속 명령은 전용 파일에만 적용해 지원하지 않는 CPU에서도 기본 계산을 실행할 수 있게 함
 set(CVE_AVX2_ENABLED OFF)
 if(ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|x64|x86_64|AMD64|amd64|i.86)$")
     if(MSVC)
@@ -70,6 +80,7 @@ endfunction()
 
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${CVE_HEADERS} ${CVE_SOURCES})
 
+# C++ 앱에 직접 포함할 기본 엔진을 만듦
 add_library(cve_core STATIC ${CVE_HEADERS} ${CVE_SOURCES})
 cve_configure_library(cve_core)
 target_compile_definitions(cve_core PUBLIC CVE_STATIC=1)
@@ -77,6 +88,7 @@ if(CVE_AVX2_ENABLED)
     target_compile_definitions(cve_core PUBLIC CVE_ENABLE_AVX2=1)
 endif()
 
+# Python 등에서 파일로 불러올 때는 C 함수까지 포함한 공유 라이브러리를 사용함
 add_library(cve_shared SHARED ${CVE_HEADERS} ${CVE_SOURCES} src/c_api.cpp)
 cve_configure_library(cve_shared)
 if(CVE_AVX2_ENABLED)

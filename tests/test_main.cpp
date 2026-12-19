@@ -1,3 +1,12 @@
+// =============================================================================
+// 파일명: test_main.cpp
+// 경로: tests/test_main.cpp
+// 목적: 거리 계산과 벡터 관리, 검색 순서, 삭제 후 복구를 검증함
+// 작성자: AI전략팀
+// 작성일: 2026-10-01
+// 수정일: 2026-12-17
+// =============================================================================
+
 #include <iostream>
 #include <vector>
 #include <cmath>
@@ -11,7 +20,7 @@
 #include "cve/vector_store.hpp"
 #include "cve/index_flat.hpp"
 
-// 경량 테스트 헬퍼
+// 통과한 검사와 실패한 검사를 집계함
 static int g_test_count = 0;
 static int g_pass_count = 0;
 
@@ -35,19 +44,27 @@ static int g_pass_count = 0;
     } \
 } while(0)
 
-#define EXPECT_THROWS(expression) do { \
+#define EXPECT_THROWS_AS(expression, exception_type) do { \
     g_test_count++; \
     bool threw = false; \
-    try { (void)(expression); } catch (const std::exception&) { threw = true; } \
+    try { (void)(expression); } catch (const exception_type&) { threw = true; } catch (...) {} \
     if (threw) ++g_pass_count; \
-    else std::cerr << "  [FAIL] expected exception: " << #expression \
+    else std::cerr << "  [FAIL] expected " << #exception_type << " from " << #expression \
                    << " (Line: " << __LINE__ << ")\n"; \
 } while(0)
+
+#define EXPECT_THROWS(expression) EXPECT_THROWS_AS(expression, std::exception)
+
+static constexpr float non_finite_values[] = {
+    std::numeric_limits<float>::quiet_NaN(),
+    std::numeric_limits<float>::infinity(),
+    -std::numeric_limits<float>::infinity()
+};
 
 void test_distance_metrics() {
     std::cout << "[TEST] 거리 계산 지표 검증...\n";
 
-    // 1. L2 거리
+    // 9개 좌표로 가속 연산 후에 남은 한 좌표까지 계산하는지 확인함
     std::vector<float> a = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f};
     std::vector<float> b = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f};
     EXPECT_NEAR(cve::compute_l2_sq_scalar(a.data(), b.data(), a.size()), 0.0f, 1e-5f);
@@ -72,11 +89,10 @@ void test_distance_metrics() {
     }
 #endif
 
-    // 2. 코사인 거리
-    // 동일 방향 벡터의 코사인 거리 = 0.0
+    // 같은 방향을 가리키는 두 벡터의 코사인 거리는 0임
     EXPECT_NEAR(cve::compute_cosine_scalar(a.data(), a.data(), a.size()), 0.0f, 1e-4f);
 
-    // 반대 방향 벡터의 코사인 거리 = 2.0
+    // 정반대 방향이면 코사인 거리는 2임
     std::vector<float> neg_a = {-1.0f, -2.0f, -3.0f, -4.0f, -5.0f, -6.0f, -7.0f, -8.0f, -9.0f};
     EXPECT_NEAR(cve::compute_cosine_scalar(a.data(), neg_a.data(), a.size()), 2.0f, 1e-4f);
     EXPECT_NEAR(cve::compute_cosine_scalar(c.data(), a.data(), a.size()), 1.0f, 1e-6f);
@@ -110,7 +126,7 @@ void test_vector_store() {
     EXPECT_TRUE(ptr0 != nullptr);
     EXPECT_TRUE(ptr1 != nullptr);
 
-    // 포인터 메모리 정렬 확인 (32바이트 정렬 여부)
+    // 배열 시작 주소가 32바이트의 배수인지 확인함
     auto addr0 = reinterpret_cast<std::uintptr_t>(ptr0);
     EXPECT_TRUE(addr0 % 32 == 0);
 
@@ -119,19 +135,31 @@ void test_vector_store() {
         EXPECT_NEAR(ptr1[i], v1[i], 1e-6f);
     }
 
-    // Adding from the store itself remains valid even if the backing buffer moves.
+    // 저장된 행을 다시 추가할 때 메모리 위치가 바뀌어도 값이 유지되는지 확인함
     const auto self_copy_id = store.add_vector(store.get_vector(0));
     EXPECT_TRUE(self_copy_id == 2 && store.size() == 3);
     const std::vector<float> batch = {9.0f, 10.0f, 11.0f, 12.0f,
                                       13.0f, 14.0f, 15.0f, 16.0f};
     const auto first_batch_id = store.add_batch(batch.data(), 2);
     EXPECT_TRUE(first_batch_id == 3 && store.size() == 5);
-    const auto before_invalid_batch = store.size();
-    const float bad_batch[] = {1.0f, 2.0f, 3.0f, 4.0f,
-                               5.0f, std::numeric_limits<float>::quiet_NaN(), 7.0f, 8.0f};
-    EXPECT_THROWS(store.add_batch(bad_batch, 2));
-    EXPECT_TRUE(store.size() == before_invalid_batch);
-    EXPECT_THROWS(store.add_vector(std::span<const float>(bad_batch, dim)));
+    const auto original_size = store.size();
+    const std::vector<float> original(store.raw_data(), store.raw_data() + original_size * dim);
+    float bad_batch[] = {17.0f, 18.0f, 19.0f, 20.0f,
+                         5.0f, 0.0f, 7.0f, 8.0f};
+    for (const float value : non_finite_values) {
+        bad_batch[dim + 1] = value;
+        const std::span<const float> invalid_row(bad_batch + dim, dim);
+        EXPECT_THROWS_AS(store.add_vector(invalid_row), std::invalid_argument);
+        EXPECT_TRUE(store.size() == original_size);
+        EXPECT_THROWS_AS(store.add_batch(bad_batch, 2), std::invalid_argument);
+        EXPECT_TRUE(store.size() == original_size &&
+                    std::equal(original.begin(), original.end(), store.raw_data()));
+    }
+
+    const auto recovered_id = store.add_vector(std::span<const float>(bad_batch, dim));
+    EXPECT_TRUE(recovered_id == original_size && store.size() == original_size + 1);
+    const float* recovered = store.get_vector(recovered_id);
+    EXPECT_TRUE(recovered != nullptr && std::equal(bad_batch, bad_batch + dim, recovered));
 }
 
 void test_index_flat() {
@@ -139,6 +167,9 @@ void test_index_flat() {
     constexpr std::size_t dim = 3;
     cve::IndexFlat index(dim, cve::MetricType::L2);
 
+    // 미리 확보한 공간은 실제 행 수에 포함하지 않음 이후 추가할 때 같은 ID 순서를 유지함
+    index.reserve(2);
+    EXPECT_TRUE(index.size() == 0 && index.slots() == 0);
     std::vector<float> v0 = {0.0f, 0.0f, 0.0f};
     std::vector<float> v1 = {1.0f, 0.0f, 0.0f};
     std::vector<float> v2 = {2.0f, 0.0f, 0.0f};
@@ -151,16 +182,16 @@ void test_index_flat() {
 
     EXPECT_TRUE(index.size() == 4);
 
-    // 쿼리: {0.9f, 0.0f, 0.0f} -> 가장 가까운 순: v1 (거리 0.01), v0 (0.81), v2 (1.21)
+    // 첫 좌표 0.9와의 차이를 제곱하면 v1은 0.01, v0은 0.81, v2는 1.21임
     std::vector<float> query = {0.9f, 0.0f, 0.0f};
     auto results = index.search(query, 3);
 
     EXPECT_TRUE(results.size() == 3);
-    EXPECT_TRUE(results[0].id == 1); // v1
-    EXPECT_TRUE(results[1].id == 0); // v0
-    EXPECT_TRUE(results[2].id == 2); // v2
+    EXPECT_TRUE(results[0].id == 1);
+    EXPECT_TRUE(results[1].id == 0);
+    EXPECT_TRUE(results[2].id == 2);
 
-    // 결과 오름차순(점수 증가 순) 검증
+    // 가까운 점부터 나오는지 확인함
     EXPECT_TRUE(results[0].score <= results[1].score);
     EXPECT_TRUE(results[1].score <= results[2].score);
 
@@ -171,10 +202,22 @@ void test_index_flat() {
     const auto tied_results = tied.search(same, 2);
     EXPECT_TRUE(tied_results[0].id == 0 && tied_results[1].id == 1);
 
-    const float invalid[] = {0.0f, std::numeric_limits<float>::infinity()};
-    EXPECT_THROWS(tied.add(invalid));
-    EXPECT_THROWS(tied.search(invalid, 1));
-    EXPECT_TRUE(tied.size() == 2);
+    for (const float value : non_finite_values) {
+        const float bad_batch[] = {2.0f, 3.0f, 0.0f, value};
+        const float* invalid_row = bad_batch + tied.dimension();
+        EXPECT_THROWS_AS(tied.add(invalid_row), std::invalid_argument);
+        EXPECT_TRUE(tied.size() == 2 && tied.slots() == 2);
+        EXPECT_THROWS_AS(tied.add_batch(bad_batch, 2), std::invalid_argument);
+        EXPECT_TRUE(tied.size() == 2 && tied.slots() == 2);
+        EXPECT_THROWS_AS(tied.search(invalid_row, 1), std::invalid_argument);
+        EXPECT_THROWS_AS(tied.search_batch(bad_batch, 2, 1, {}, 1), std::invalid_argument);
+        EXPECT_THROWS_AS(tied.search_batch(bad_batch, 2, 1, {}, 2), std::invalid_argument);
+
+        const auto unchanged = tied.search(same, 2);
+        EXPECT_TRUE(unchanged.size() == 2 && unchanged[0].id == 0 && unchanged[1].id == 1 &&
+                    unchanged[0].score == 0.0f && unchanged[1].score == 0.0f);
+    }
+    EXPECT_TRUE(tied.add(same) == 2 && tied.size() == 3 && tied.slots() == 3);
     EXPECT_THROWS(cve::IndexFlat(2, static_cast<cve::MetricType>(99)));
 }
 
@@ -231,7 +274,7 @@ void test_metadata_delete_persistence_and_parallel_batch() {
     EXPECT_TRUE(restored_filtered.size() == 1 && restored_filtered[0].id == source_id);
 
     const auto recreated_clean_id = restored.upsert(cleaned, clean_meta);
-    EXPECT_TRUE(recreated_clean_id == 4); // Removed IDs are not reused.
+    EXPECT_TRUE(recreated_clean_id == 4); // 복원한 뒤에도 삭제한 ID를 다시 쓰지 않음
     EXPECT_TRUE(restored.remove_document("doc-a") == 3);
     EXPECT_TRUE(restored.size() == 1);
 

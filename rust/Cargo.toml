@@ -1,0 +1,28 @@
+# 파일명: Cargo.toml
+# 경로: rust/Cargo.toml
+# 목적: 로컬 C++ 엔진을 사용하는 Rust 패키지를 정의함
+# 작성자: AI전략팀
+# 작성일: 2026-12-15
+# 수정일: 2026-12-17
+[package]
+name = "vector-engine"
+version = "0.1.0"
+edition = "2021"
+publish = false
+links = "cve_core"
+default-run = "feature-rank"
+
+[features]
+default = ["ann"]
+ann = ["dep:usearch"]
+
+[dependencies]
+usearch = { version = "=2.26.6", default-features = false, optional = true }
+chrono = { version = "0.4.45", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+tempfile = "3"
+
+[build-dependencies]
+cmake = "0.1.58"
