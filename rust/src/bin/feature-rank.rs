@@ -4,7 +4,7 @@
 // 목적: 원문 없이 받은 특성 번호 집합을 기존 C++ 코사인 색인으로 검색함
 // 작성자: AI전략팀
 // 작성일: 2026-12-17
-// 수정일: 2026-12-17
+// 수정일: 2026-12-20
 // =============================================================================
 use std::collections::BTreeMap;
 use std::io::{self, Read};
@@ -49,9 +49,8 @@ fn rank(input: &str) -> Result<Vec<(u32, f32)>, &'static str> {
     };
     let mut q: Vec<f32> = query.iter().map(weight).collect();
     q.push(0.);
-    let mut matrix = Vec::with_capacity(q.len() * docs.len());
-    for doc in &docs {
-        let mut row = vec![0f32; q.len()];
+    let mut matrix = vec![0f32; q.len() * docs.len()];
+    for (doc, row) in docs.iter().zip(matrix.chunks_exact_mut(q.len())) {
         let mut remainder = 0.;
         for term in doc {
             let w = weight(term);
@@ -62,15 +61,13 @@ fn rank(input: &str) -> Result<Vec<(u32, f32)>, &'static str> {
         }
         // 질의에 없는 특성도 문서 벡터의 길이에 영향을 줌 마지막 칸에 모으면 길이를 유지하면서 칸 수를 줄일 수 있음
         row[query.len()] = remainder.sqrt();
-        matrix.extend(row);
     }
     let mut index = Index::new(q.len(), Metric::Cosine).map_err(|_| "index")?;
     index.add_batch(&matrix, q.len()).map_err(|_| "add")?;
-    let mut hits = index.search(&q, docs.len()).map_err(|_| "search")?;
+    // 엔진이 거리와 입력 위치 순서로 반환하므로 상위 10개만 받음
+    let mut hits = index.search(&q, 10).map_err(|_| "search")?;
     // 특성이 하나도 겹치지 않으면 코사인 거리가 1이므로 결과에서 제외함
     hits.retain(|(_, distance)| distance.is_finite() && *distance < 1.);
-    hits.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    hits.truncate(10);
     Ok(hits)
 }
 
@@ -107,4 +104,10 @@ fn cosine_preserves_non_query_length_and_excludes_unrelated_rows() {
     for bad in ["1\n", "1\n0\n", "1\n1 1\n", "1\n3 2\n", "1\ntext\n"] {
         assert!(rank(bad).is_err());
     }
+}
+
+#[test]
+fn top_ten_uses_input_order_when_scores_are_tied() {
+    let hits = rank(&format!("1\n2\n{}3\n", "1\n".repeat(12))).unwrap();
+    assert_eq!(hits, (1..=10).map(|id| (id, 0.)).collect::<Vec<_>>());
 }

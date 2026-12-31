@@ -4,13 +4,13 @@
 // 목적: 별도 프로세스에서 임베딩 검색과 스냅샷 재시작 및 실패 계약을 검증함
 // 작성자: AI전략팀
 // 작성일: 2026-12-17
-// 수정일: 2026-12-18
+// 수정일: 2026-12-20
 // =============================================================================
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Write,
+    io::{ErrorKind, Write},
     process::{Command, Output, Stdio},
 };
 use tempfile::tempdir;
@@ -18,12 +18,12 @@ use tempfile::tempdir;
 const SCHEMA: &str = "kproject-embeddings-v1";
 
 fn row(id: &str, date: &str, vector: [f64; 2]) -> Value {
-    json!({"id":id, "scope":"project:doc-draft", "status":"active", "date":date, "vector":vector})
+    json!({"id":id, "scope":"project:doc-craft", "status":"active", "date":date, "vector":vector})
 }
 
 fn request() -> Value {
     let mut data = json!({
-        "schema_version": SCHEMA, "scope":"project:doc-draft", "query":[1,0],
+        "schema_version": SCHEMA, "scope":"project:doc-craft", "query":[1,0],
         "since":"2026-12-01", "until":"2026-12-17", "limit":2,
         "records":[
             row("elsewhere", "2026-12-05", [1.,0.]),
@@ -42,19 +42,21 @@ fn request() -> Value {
 
 fn invoke(input: &str, args: &[&str]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_embedding-rank"))
+        .env_remove("KPROJECT_HNSW_CACHE")
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
-    child.wait_with_output().unwrap()
+    let write = child.stdin.take().unwrap().write_all(input.as_bytes());
+    let output = child.wait_with_output().unwrap();
+    if let Err(error) = write {
+        // 잘못된 옵션은 표준 입력을 열기 전에 거절할 수 있음 종료 상태와 오류 출력은 호출부에서 확인함
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+        assert!(!output.status.success());
+    }
+    output
 }
 
 fn search(input: &Value, args: &[&str], expected: &[&str]) {
@@ -126,6 +128,7 @@ fn catalog_is_stable_selects_distinct_classes_and_rejects_chaining() {
         ("/rows/1/vector", json!([1])),
         ("/rows/1/id", json!("a")),
         ("/cluster_threshold", json!(1.2)),
+        ("/cluster_threshold", json!(1.00000001)),
         ("/schema_version", json!("PRIVATE_INPUT")),
     ] {
         let mut bad = data.clone();
@@ -289,6 +292,54 @@ fn real_vectors_keep_cosine_order_at_extreme_scales() {
 }
 
 #[test]
+fn cosine_threshold_distinguishes_small_signs_and_keeps_first_tie() {
+    let mut data = request();
+    data["records"] = json!([
+        row("negative", "2026-12-01", [-1e-9, 1.]),
+        row("zero", "2026-12-12", [0., 1.]),
+        row("positive", "2026-12-17", [1e-9, 1.]),
+        row("tie", "2026-12-17", [1e-9, 1.])
+    ]);
+    data["limit"] = json!(1);
+    search(&data, &[], &["positive"]);
+    data["limit"] = json!(4);
+    search(&data, &["--min-similarity", "1e-10"], &["positive", "tie"]);
+    let options = ["--scored", "--min-similarity", "0"];
+    let result = invoke(&data.to_string(), &options);
+    assert!(result.status.success());
+    let reply: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(reply["ids"], json!(["positive", "tie", "zero"]));
+    assert_eq!(reply["similarities"], json!([1e-9, 1e-9, 0.0]));
+    #[cfg(feature = "ann")]
+    {
+        let args = ["--scored", "--min-similarity", "0", "--hnsw", "--int8"];
+        assert_eq!(invoke(&data.to_string(), &args).stdout, result.stdout);
+    }
+}
+
+#[test]
+fn threshold_one_includes_identical_vectors_in_search_and_catalog() {
+    let mut data = request();
+    data["records"] = json!([row("same", "2026-12-12", [1., 0.])]);
+    data["query"] = json!([1, 2, 3, 4, 5]);
+    data["records"][0]["vector"] = data["query"].clone();
+    search(&data, &["--min-similarity", "1"], &["same"]);
+
+    let batch = json!({
+        "schema_version":"kproject-catalog-vectors-v1", "cluster_threshold":1,
+        "rows":[
+            {"id":"a", "class":1, "vector":[1,1]},
+            {"id":"b", "class":0, "vector":[1,1]}
+        ]
+    });
+    let output = invoke(&batch.to_string(), &["--catalog"]);
+    assert!(output.status.success());
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["nearest"]["b"], json!([["a", 1.0]]));
+    assert_eq!(reply["groups"], json!([{"ids":["a","b"],"minimum":1.0}]));
+}
+
+#[test]
 fn threshold_and_evidence_follow_filters() {
     let input = request().to_string();
     let check = |options: &[&str]| {
@@ -302,7 +353,7 @@ fn threshold_and_evidence_follow_filters() {
     #[cfg(feature = "ann")]
     check(&["--scored", "--min-similarity", "0.57", "--hnsw", "--int8"]);
     search(&request(), &["--min-similarity", "1"], &[]);
-    for bad in ["NaN", "-2", "1.1", "inf"] {
+    for bad in ["NaN", "-2", "1.1", "-1.00000001", "1.00000001", "inf"] {
         rejected(&input, &["--min-similarity", bad]);
     }
     rejected(&input, &["--int8"]);

@@ -4,7 +4,7 @@
 // 목적: 실수 벡터와 메타데이터를 검증하고 조건에 맞는 후보의 ID와 선택한 코사인 유사도를 반환함
 // 작성자: AI전략팀
 // 작성일: 2026-12-17
-// 수정일: 2026-12-17
+// 수정일: 2026-12-20
 // =============================================================================
 use chrono::NaiveDate;
 use serde::{
@@ -13,13 +13,14 @@ use serde::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    cmp::Ordering,
+    collections::{BinaryHeap, HashSet},
     env, fs,
     io::{self, Write},
     path::Path,
 };
 use tempfile::NamedTempFile;
-use vector_engine::{Index, Metric};
+use vector_engine::cosine_similarity;
 
 #[path = "embedding-rank/catalog.rs"]
 mod catalog;
@@ -182,6 +183,7 @@ fn validate(request: &Request, snapshot: &Snapshot) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "ann")]
 fn scaled(vector: &[f32]) -> impl Iterator<Item = f32> + '_ {
     // 가장 큰 절댓값으로 나누면 방향은 유지되고 제곱할 때 값이 너무 커지거나 작아질 위험이 줄어듦
     let max = vector.iter().map(|v| v.abs()).fold(0.0, f32::max);
@@ -210,9 +212,9 @@ fn options() -> Result<Options> {
             Some("--min-similarity") if opt.threshold.is_none() => {
                 opt.threshold = Some(
                     args.next()
-                        .and_then(|v| v.to_str()?.parse::<f32>().ok())
+                        .and_then(|v| v.to_str()?.parse::<f64>().ok())
                         .filter(|v| (-1.0..=1.0).contains(v))
-                        .ok_or("invalid_threshold")?,
+                        .ok_or("invalid_threshold")? as f32,
                 );
             }
             Some("--save" | "--load") if opt.save.is_none() && opt.load.is_none() => {
@@ -234,6 +236,31 @@ fn options() -> Result<Options> {
         return Err("int8_requires_hnsw");
     }
     Ok(opt)
+}
+
+// 가장 낮은 유사도가 힙의 맨 위임 동점이면 입력 순서가 늦은 후보부터 교체함
+#[derive(PartialEq)]
+struct Hit {
+    score: f32,
+    position: usize,
+}
+
+// 엔진에서 유한한 점수만 받고 부호가 다른 영을 하나로 통일함
+impl Eq for Hit {}
+
+impl Ord for Hit {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .score
+            .total_cmp(&self.score)
+            .then(self.position.cmp(&other.position))
+    }
+}
+
+impl PartialOrd for Hit {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 fn rank<'a>(request: &Request, snapshot: &'a Snapshot, opt: &Options) -> Result<Response<'a>> {
@@ -262,10 +289,10 @@ fn rank<'a>(request: &Request, snapshot: &'a Snapshot, opt: &Options) -> Result<
     if rows.is_empty() || request.limit == 0 {
         return Ok(response);
     }
-    let query: Vec<_> = scaled(&request.query).collect();
     #[cfg(feature = "ann")]
     let rows = if opt.hnsw {
         // 근사 검색은 비교할 후보만 고름 정밀 순위와 기준값은 원래 정밀도로 계산함
+        let query: Vec<_> = scaled(&request.query).collect();
         let pool_limit = request.limit.saturating_mul(4).max(32);
         let mut positions = if let Some(file) =
             env::var_os("KPROJECT_HNSW_CACHE").filter(|_| opt.scored)
@@ -286,8 +313,11 @@ fn rank<'a>(request: &Request, snapshot: &'a Snapshot, opt: &Options) -> Result<
         } else {
             let mut graph =
                 vector_engine::ann::CandidateIndex::new(snapshot.dimension, rows.len(), opt.int8)?;
+            let mut vector = Vec::with_capacity(snapshot.dimension);
             for (i, row) in rows.iter().enumerate() {
-                graph.add(i as u32, &scaled(&row.vector).collect::<Vec<_>>())?;
+                vector.clear();
+                vector.extend(scaled(&row.vector));
+                graph.add(i as u32, &vector)?;
             }
             graph.candidates(&query, pool_limit)?
         };
@@ -300,34 +330,27 @@ fn rank<'a>(request: &Request, snapshot: &'a Snapshot, opt: &Options) -> Result<
     } else {
         rows
     };
-    if rows.is_empty() {
-        return Ok(response);
-    }
-    let mut index = Index::new(snapshot.dimension, Metric::Cosine).map_err(|_| "index")?;
-    let matrix = rows
-        .iter()
-        .flat_map(|r| scaled(&r.vector))
-        .collect::<Vec<_>>();
-    index
-        .add_batch(&matrix, snapshot.dimension)
-        .map_err(|_| "add")?;
-    drop(matrix);
-    for (position, distance) in index
-        .search(&query, request.limit.min(rows.len()))
-        .map_err(|_| "search")?
-    {
-        if !distance.is_finite() {
-            return Err("invalid_distance");
-        }
-        let score = (1.0 - distance).clamp(-1., 1.);
+    // 한 번만 비교하는 후보 벡터는 복사하지 않고 원본을 읽음 통과한 상위 limit개만 유지함
+    let mut hits = BinaryHeap::new();
+    for (position, row) in rows.iter().enumerate() {
+        let score =
+            cosine_similarity(&request.query, &row.vector).map_err(|_| "invalid_distance")?;
         if opt.threshold.is_some_and(|min| score < min) {
-            break;
+            continue;
         }
-        response
-            .ids
-            .push(&rows.get(position as usize).ok_or("invalid_position")?.id);
+        let hit = Hit { position, score };
+        if hits.len() < request.limit {
+            hits.push(hit);
+        } else if let Some(mut worst) = hits.peek_mut() {
+            if hit < *worst {
+                *worst = hit;
+            }
+        }
+    }
+    for hit in hits.into_sorted_vec() {
+        response.ids.push(&rows[hit.position].id);
         if let Some(values) = response.similarities.as_mut() {
-            values.push(score);
+            values.push(hit.score);
         }
     }
     Ok(response)

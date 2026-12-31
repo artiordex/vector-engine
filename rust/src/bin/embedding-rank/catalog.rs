@@ -4,7 +4,7 @@
 // 목적: 같은 문서 대장의 벡터를 한 번 색인하고 사업별 근거와 완전 연결 군집을 반환함
 // 작성자: AI전략팀
 // 작성일: 2026-12-17
-// 수정일: 2026-12-18
+// 수정일: 2026-12-20
 // =============================================================================
 
 use super::{valid_label, Object, Result};
@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::io::{self, Read, Write};
+use vector_engine::cosine_similarity;
 
 const SCHEMA: &str = "kproject-catalog-vectors-v1";
 const MAX_BYTES: u64 = 128 << 20;
@@ -30,7 +31,7 @@ struct Document {
 #[serde(deny_unknown_fields)]
 struct Batch {
     schema_version: String,
-    cluster_threshold: f32,
+    cluster_threshold: f64,
     rows: Vec<Object<Document>>,
     #[serde(default)]
     metrics: bool,
@@ -66,35 +67,24 @@ struct Scores<'a> {
 }
 
 impl<'a> Scores<'a> {
-    fn new(rows: &'a mut [Document]) -> Result<Self> {
+    fn new(rows: &'a [Document]) -> Result<Self> {
         let dim = rows[0].vector.len();
         if !(1..=4096).contains(&dim) {
             return Err("invalid_dimension");
         }
         let mut previous = None;
-        for row in rows.iter_mut() {
+        for row in rows {
             if !valid_label(&row.id)
                 || row.id.len() > 128
                 || row.class > 128
                 || previous == Some(&row.id)
                 || row.vector.len() != dim
+                || !row.vector.iter().all(|v| v.is_finite())
+                || row.vector.iter().all(|v| *v == 0.)
             {
                 return Err("invalid_catalog_row");
             }
             previous = Some(&row.id);
-            // f32의 최솟값과 최댓값도 제곱할 수 있도록 정규화에 f64를 사용함
-            let norm = row
-                .vector
-                .iter()
-                .map(|&x| f64::from(x).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            if !norm.is_finite() || norm == 0.0 {
-                return Err("invalid_catalog_row");
-            }
-            for x in &mut row.vector {
-                *x = (f64::from(*x) / norm) as f32;
-            }
         }
         Ok(Self {
             values: vec![f32::NAN; rows.len() * (rows.len() - 1) / 2],
@@ -103,21 +93,16 @@ impl<'a> Scores<'a> {
         })
     }
 
-    fn get(&mut self, i: usize, j: usize) -> f32 {
+    fn get(&mut self, i: usize, j: usize) -> Result<f32> {
         debug_assert_ne!(i, j);
         let b = i.max(j);
         let value = &mut self.values[b * (b - 1) / 2 + i.min(j)];
         if value.is_nan() {
-            *value = self.rows[i]
-                .vector
-                .iter()
-                .zip(&self.rows[j].vector)
-                .map(|(&x, &y)| f64::from(x) * f64::from(y))
-                .sum::<f64>()
-                .clamp(-1., 1.) as f32;
+            *value = cosine_similarity(&self.rows[i].vector, &self.rows[j].vector)
+                .map_err(|_| "invalid_catalog_row")?;
             self.evaluated += 1;
         }
-        *value
+        Ok(*value)
     }
 }
 
@@ -133,12 +118,18 @@ fn candidates(rows: &[Document]) -> Result<Vec<(usize, usize)>> {
     #[cfg(feature = "ann")]
     {
         let mut index = vector_engine::ann::CandidateIndex::new(rows[0].vector.len(), n, false)?;
+        // 근사 후보용 벡터만 정규화함 두 번째 비교에 쓸 원본 좌표는 덮어쓰지 않음
+        let mut vector = Vec::with_capacity(rows[0].vector.len());
         for (i, row) in rows.iter().enumerate() {
-            index.add(i as u32, &row.vector)?;
+            vector.clear();
+            vector.extend(super::scaled(&row.vector));
+            index.add(i as u32, &vector)?;
         }
         let mut pairs = Vec::new();
         for (i, row) in rows.iter().enumerate() {
-            for id in index.candidates(&row.vector, 33)? {
+            vector.clear();
+            vector.extend(super::scaled(&row.vector));
+            for id in index.candidates(&vector, 33)? {
                 let j = id as usize;
                 if j >= n {
                     return Err("invalid_candidate");
@@ -158,13 +149,13 @@ fn cluster<'a>(
     scores: &mut Scores<'a>,
     pairs: Vec<(usize, usize)>,
     threshold: f32,
-) -> Vec<Group<'a>> {
+) -> Result<Vec<Group<'a>>> {
     let rows = scores.rows;
     let mut owner: Vec<_> = (0..rows.len()).collect();
     let mut groups: Vec<_> = (0..rows.len()).map(|i| (vec![i], 1f32)).collect();
     let mut queue = BinaryHeap::new();
     for (i, j) in pairs {
-        let score = scores.get(i, j);
+        let score = scores.get(i, j)?;
         if score >= threshold {
             // 비음수 유사도는 비트 순서가 값 순서와 같음 동점이면 먼저 온 ID를 우선함
             queue.push((score.max(0.).to_bits(), Reverse((i, j))));
@@ -179,7 +170,7 @@ fn cluster<'a>(
         let mut minimum = 1f32;
         'check: for &a in &groups[i].0 {
             for &b in &groups[j].0 {
-                minimum = minimum.min(scores.get(a, b));
+                minimum = minimum.min(scores.get(a, b)?);
                 if minimum < threshold {
                     break 'check;
                 }
@@ -200,7 +191,7 @@ fn cluster<'a>(
         groups[i].0.extend(other);
         groups[i].1 = minimum.min(groups[j].1).min(groups[i].1);
     }
-    groups
+    Ok(groups
         .into_iter()
         .filter(|(ids, _)| ids.len() > 1)
         .map(|(mut ids, minimum)| {
@@ -210,7 +201,7 @@ fn cluster<'a>(
                 minimum,
             }
         })
-        .collect()
+        .collect())
 }
 
 /// 제품 한 곳의 최대 4096행을 받아 사업별 근거와 완전 연결 군집을 반환함
@@ -237,11 +228,10 @@ pub(super) fn run() -> Result<()> {
     // 동점일 때 디렉터리 순회 순서가 달라도 같은 근거와 묶음을 선택함
     rows.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     drop(input);
-    let mut scores = Scores::new(&mut rows)?;
-    let rows = scores.rows;
-    let pairs = candidates(rows)?;
+    let mut scores = Scores::new(&rows)?;
+    let pairs = candidates(&rows)?;
     let candidate_pairs = pairs.len();
-    let groups = cluster(&mut scores, pairs, batch.cluster_threshold);
+    let groups = cluster(&mut scores, pairs, batch.cluster_threshold as f32)?;
     let mut nearest = BTreeMap::new();
     let references: Vec<_> = rows
         .iter()
@@ -252,7 +242,7 @@ pub(super) fn run() -> Result<()> {
         // 사업 근거는 근사 후보에서 빠졌더라도 반드시 원래 벡터로 전수 비교함
         let mut best = BTreeMap::new();
         for &(j, anchor) in &references {
-            let score = scores.get(i, j);
+            let score = scores.get(i, j)?;
             let current = best
                 .entry(anchor.class)
                 .or_insert((anchor.id.as_str(), score));
