@@ -3,7 +3,7 @@
 // 목적: C++ 색인의 소유권과 버퍼 경계를 Rust에서 관리함
 // 작성자: AI전략팀
 // 작성일: 2026-12-15
-// 수정일: 2026-12-17
+// 수정일: 2026-12-20
 
 //! 숫자 배열을 넣은 뒤 가까운 순서대로 ID와 점수를 찾는 C++ 검색 엔진의 Rust 인터페이스임
 //!
@@ -20,6 +20,8 @@
 
 #[cfg(feature = "ann")]
 pub mod ann;
+pub mod batch;
+pub mod topics;
 
 use std::{
     ffi::{c_char, c_int, c_void, CStr, CString},
@@ -29,6 +31,7 @@ type Handle = *mut c_void;
 extern "C" {
     fn cve_abi_version() -> u32;
     fn cve_last_error() -> *const c_char;
+    fn cve_cosine_similarity(a: *const f32, b: *const f32, dim: usize, out: *mut f32) -> c_int;
     fn cve_index_create_ex(dim: usize, metric: c_int, out: *mut Handle) -> c_int;
     fn cve_index_destroy(h: Handle);
     fn cve_index_load(path: *const c_char, out: *mut Handle) -> c_int;
@@ -96,6 +99,16 @@ fn check(code: i32) -> Result<()> {
 }
 fn path(s: &str) -> Result<CString> {
     CString::new(s).map_err(|_| invalid("경로에 NUL을 사용할 수 없음"))
+}
+/// 같은 차원의 유한한 두 벡터에서 코사인 유사도 -1~1을 바로 구함
+/// 빈 배열은 거부함 영벡터의 유사도는 0임 거리로 바꿨다가 복원할 때 사라지는 작은 점수도 보존함
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Result<f32> {
+    if a.is_empty() || a.len() != b.len() {
+        return Err(invalid("두 벡터의 차원은 같고 1 이상이어야 함"));
+    }
+    let mut score = 0.;
+    check(unsafe { cve_cosine_similarity(a.as_ptr(), b.as_ptr(), a.len(), &mut score) })?;
+    Ok(score)
 }
 /// C++ 색인 하나를 독점 소유하며 종료 시 자동 해제함
 pub struct Index(NonNull<c_void>);
@@ -175,6 +188,17 @@ impl Index {
             )
         })?;
         Ok(ids.into_iter().zip(scores).take(n).collect())
+    }
+}
+#[test]
+fn direct_similarity_keeps_small_scores_and_rejects_invalid_vectors() {
+    assert!(cosine_similarity(&[], &[]).is_err());
+    assert!(cosine_similarity(&[1.], &[1., 0.]).is_err());
+    assert!(cosine_similarity(&[f32::INFINITY], &[0.]).is_err());
+    assert!(cosine_similarity(&[0.], &[f32::NAN]).is_err());
+    assert_eq!(cosine_similarity(&[1., 0.], &[0., 0.]).unwrap(), 0.);
+    for x in [-1e-9, 1e-9] {
+        assert_eq!(cosine_similarity(&[1., 0.], &[x, 1.]).unwrap(), x);
     }
 }
 #[test]

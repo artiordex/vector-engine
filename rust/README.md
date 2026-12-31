@@ -2,10 +2,10 @@
 =============================================================================
 파일명: README.md
 경로: rust/README.md
-목적: Rust에서 벡터를 검색하고 두 순위 계산 명령을 사용하는 방법을 안내함
+목적: Rust 벡터 검색과 순위 계산 명령의 입력과 검증 방법을 안내함
 작성자: AI전략팀
 작성일: 2026-12-15
-수정일: 2026-12-18
+수정일: 2026-12-20
 =============================================================================
 -->
 
@@ -36,6 +36,26 @@ cargo run --locked --example search
 둘째 점수는 `(1-0)² + (0-1)² = 2`임
 예제에 첫 번째 인자로 기존 2차원 색인 파일을 지정하면 해당 파일을 읽고 두 번째 경로까지 지정하면 거기에 다시 저장함
 
+## 주제 점수와 일괄 검색
+
+`topic-score`는 승인된 후보의 코사인 점수와 희소 주제 가중치를 한 번에 받아 입력 순서로 반환함
+주제 점수는 `(1−alpha) × dense + alpha × 주제 코사인`임 주제 벡터가 비면 기존 점수를 유지함
+`matched_clusters`의 두 번째 값은 혼합 전 주제 코사인에 대한 기여도임
+요청 ≤4 MiB · 후보 ≤2,048개 · 벡터당 주제 ≤256개 · 중복 ID 또는 범위 오류는 일괄 거절함
+
+```bash
+cargo build --release --locked --bin topic-score
+install -Dm755 "${CARGO_TARGET_DIR:-target}/release/topic-score" ../build/cli/topic-score
+printf '%s\n' '{"schema":"topic-score-v1","alpha":0.25,"query":{"통계":1},"rows":[{"id":"1","dense":0.6,"clusters":{"통계":1}}]}' | ../build/cli/topic-score
+cargo run --release --locked --example batch_bench
+```
+
+예제 기댓값은 `score ≈ 0.7`과 `matched_clusters = [["통계",1]]`임
+호스트에서는 `PATH` 또는 `ARTIORDEX_TOPIC_SCORE`로 실행 파일을 지정함
+[batch::bounded](src/batch.rs)는 색인·접근 범위·모델별로 분리함 포화 시 `Full`을 반환함
+`Index::search_batch`는 같은 차원 질의를 최대 64개 받아 기존 C++ 검색을 호출함
+수집 기한에는 앞선 묶음의 처리 시간과 실제 연산 시간이 포함되지 않음
+
 ## 내 앱에 연결하기
 
 앱과 `vector-engine`이 같은 상위 폴더에 있다면 앱의 `Cargo.toml`에 아래 의존성을 설정함
@@ -64,6 +84,19 @@ fn main() -> Result<(), vector_engine::Error> {
 `Index`는 C++ 색인을 소유하고 사용이 끝나면 자동으로 해제함
 문서 정보로 필터링하거나 같은 조각을 갱신하는 함수는 [C++](../include/cve/index_flat.hpp)과 [C](../include/cve/c_api.h)에서 제공함
 
+## 공통 순위 도구
+
+`rust` 폴더에서 [읽기 전용 검사](../scripts/kproject_rankers.py)로 빌드 입력과 실행 파일의 내용·상위 10건·동점·제품 범위·유사도 0.57 경계를 확인함
+
+```bash
+python3 -IB ../scripts/kproject_rankers.py check
+```
+
+정상 시 종료 0이며 누락·변경·실패 시 종료 1과 JSON의 `issues`·`prepare`를 확인함
+최초 준비나 변경 반영 시에만 `python3 -IB ../scripts/kproject_rankers.py prepare`를 실행함
+Cargo 1.91 이상과 `Cargo.lock`에 맞는 로컬 의존성이 필요함 격리 빌드 검사에 성공하면 Cargo로 `build/kproject/release`에 두 도구만 반영함
+지문은 `build/kproject/rankers.json`에만 기록함 경로 이동·수정 시각 변경만으로 재빌드하지 않으며 일반 검색에서는 준비나 검사를 호출하지 않음
+
 ## 명령으로 후보 순위 구하기
 
 ### 특성 번호만 있다면 `feature-rank`
@@ -83,21 +116,22 @@ printf '1 2\n1 2\n3\n2\n' | cargo run --quiet --locked --bin feature-rank
 ### 벡터가 있다면 `embedding-rank`
 
 [embedding-rank](src/bin/embedding-rank.rs)는 이미 계산된 벡터와 문서 정보를 JSON으로 받음
-`scope`가 같은 `active` 항목 중에서 `since`와 `until`을 포함한 기간에 맞는 항목만 먼저 고른 뒤 거리 순으로 정렬함
+`scope`가 같은 `active` 항목 중에서 `since`와 `until`을 포함한 기간에 맞는 항목만 먼저 고름
+원래 벡터에서 코사인 유사도를 바로 계산해 높은 순으로 최대 `limit`개만 유지함 동점이면 입력 순서를 따름
 날짜 제한이 없으면 두 필드를 생략함
 
 ```bash
 cargo run --quiet --locked --bin embedding-rank <<'JSON'
 {
   "schema_version": "kproject-embeddings-v1",
-  "scope": "project:doc-draft",
+  "scope": "project:doc-craft",
   "query": [1, 0],
   "limit": 2,
   "since": "2026-12-01",
   "until": "2026-12-17",
   "records": [
-    {"id":"a","scope":"project:doc-draft","status":"active","date":"2026-12-01","vector":[0,1]},
-    {"id":"b","scope":"project:doc-draft","status":"active","date":"2026-12-17","vector":[1,0]}
+    {"id":"a","scope":"project:doc-craft","status":"active","date":"2026-12-01","vector":[0,1]},
+    {"id":"b","scope":"project:doc-craft","status":"active","date":"2026-12-17","vector":[1,0]}
   ]
 }
 JSON
@@ -108,7 +142,7 @@ JSON
 
 ## 문서 관리대장 비교
 
-`rust` 폴더에서 `cargo build --release --locked --target-dir ../build/kproject --bin embedding-rank`로 공통 실행 파일을 빌드함
+[공통 순위 도구](#공통-순위-도구)를 준비한 뒤 `rust` 폴더에서 실행함
 
 ```bash
 ../build/kproject/release/embedding-rank --catalog <<'JSON'
@@ -152,7 +186,6 @@ JSON
 두 파일의 형식이 달라 서로 바꿔 읽을 수 없음
 `--save`는 검색 조건에서 제외된 레코드도 저장함 질의와 필터는 저장하지 않음
 
-`kproject`가 사용하는 두 실행 파일을 다시 빌드할 때는 `cargo build --locked --release --bins --target-dir ../build/kproject`를 실행함
 [빌드 스크립트](build.rs)가 C++ 엔진을 앱에 포함하므로 배포할 때 별도 `cve_shared` 파일이나 엔진 저장소가 필요하지 않음
 엔진을 바꾸면 앱을 다시 빌드하고 대상 운영체제의 C++ 런타임을 확인함
 색인과 임베딩 모델은 업데이트해도 보존되는 데이터 폴더에서 관리하고, 검색할 때도 저장할 때와 같은 모델과 전처리 규칙을 사용함

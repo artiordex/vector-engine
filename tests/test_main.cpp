@@ -4,7 +4,7 @@
 // 목적: 거리 계산과 벡터 관리, 검색 순서, 삭제 후 복구를 검증함
 // 작성자: AI전략팀
 // 작성일: 2026-10-01
-// 수정일: 2026-12-17
+// 수정일: 2026-12-20
 // =============================================================================
 
 #include <iostream>
@@ -98,6 +98,61 @@ void test_distance_metrics() {
     EXPECT_NEAR(cve::compute_cosine_scalar(c.data(), a.data(), a.size()), 1.0f, 1e-6f);
     EXPECT_NEAR(cve::compute_distance(cve::MetricType::L2, a.data(), c.data(), a.size()),
                 expected_sq, 1e-4f);
+}
+
+void test_cosine_extremes_and_batch() {
+    // SIMD 네 좌표 묶음과 마지막 한 좌표를 모두 거치도록 9차원을 사용함
+    constexpr std::size_t dim = 9;
+    for (const float scale : {std::numeric_limits<float>::denorm_min(), 1e-30f,
+                              1e30f, std::numeric_limits<float>::max()}) {
+        cve::IndexFlat index(dim, cve::MetricType::Cosine);
+        const float rows[4][dim] = {
+            {scale, 0, 0, 0, 0, 0, 0, 0, -scale},
+            {scale, 0, 0, 0, 0, 0, 0, 0, scale},
+            {-scale, 0, 0, 0, 0, 0, 0, 0, -scale},
+            {}
+        };
+        for (const auto& row : rows) index.add(row);
+        EXPECT_TRUE(cve::compute_cosine_scalar(rows[1], rows[2], dim) == 2.0f);
+        EXPECT_TRUE(cve::compute_cosine_similarity(rows[1], rows[0], dim) == 0.0);
+        EXPECT_TRUE(cve::compute_cosine_similarity(rows[1], rows[3], dim) == 0.0);
+        const float queries[2 * dim] = {1, 0, 0, 0, 0, 0, 0, 0, 1,
+                                       -1, 0, 0, 0, 0, 0, 0, 0, -1};
+        const auto batch = index.search_batch(queries, 2, 4, {}, 2);
+        for (std::size_t q = 0; q < 2; ++q) {
+            const auto serial = index.search(queries + q * dim, 4);
+            const auto& hits = batch.at(q);
+            EXPECT_TRUE(hits.size() == 4 && serial.size() == 4);
+            EXPECT_TRUE(hits.at(0).id == 1 + q && hits.at(0).score == 0.0f);
+            EXPECT_TRUE(hits.at(1).id == 0 && hits.at(1).score == 1.0f);
+            EXPECT_TRUE(hits.at(2).id == 3 && hits.at(2).score == 1.0f);
+            EXPECT_TRUE(hits.at(3).id == 2 - q && hits.at(3).score == 2.0f);
+            for (std::size_t i = 0; i < 4; ++i) {
+                EXPECT_TRUE(hits.at(i).id == serial.at(i).id && hits.at(i).score == serial.at(i).score);
+            }
+        }
+    }
+}
+
+void test_cosine_top_k_near_tie() {
+    // float로 먼저 제곱합을 반올림하면 세 거리가 0.25로 같아지지만 정밀 계산에서는 1과 2만 동점임
+    constexpr std::size_t dim = 16;
+    constexpr float step = 2 * std::numeric_limits<float>::epsilon();
+    float query[dim];
+    for (std::size_t i = 0; i < dim; ++i) query[i] = static_cast<float>(i % 3);
+    cve::IndexFlat index(dim, cve::MetricType::Cosine);
+    std::vector<float> row(dim, 1.0f);
+    index.add(row);
+    row[2] += step;
+    index.add(row);
+    row[2] = 1.0f;
+    row[0] -= step;
+    index.add(row);
+    const auto full = index.search(query, 3);
+    EXPECT_TRUE(full.at(0).id == 1 && full.at(1).id == 2 && full.at(2).id == 0);
+    EXPECT_TRUE(full.at(0).score == full.at(1).score && full.at(1).score < full.at(2).score);
+    const auto best = index.search(query, 1);
+    EXPECT_TRUE(best.at(0).id == full.at(0).id && best.at(0).score == full.at(0).score);
 }
 
 void test_vector_store() {
@@ -299,6 +354,8 @@ int main() {
     std::cout << "========================================\n";
 
     test_distance_metrics();
+    test_cosine_extremes_and_batch();
+    test_cosine_top_k_near_tie();
     test_vector_store();
     test_index_flat();
     test_metadata_delete_persistence_and_parallel_batch();

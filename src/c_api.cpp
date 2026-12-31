@@ -4,14 +4,16 @@
 // 목적: C++ 검색 결과와 오류를 C에서 읽을 수 있는 형태로 변환함
 // 작성자: AI전략팀
 // 작성일: 2026-10-02
-// 수정일: 2026-12-18
+// 수정일: 2026-12-20
 // =============================================================================
 
 #include "cve/c_api.h"
 
+#include "cve/distance.hpp"
 #include "cve/index_flat.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <exception>
 #include <filesystem>
 #include <limits>
@@ -225,6 +227,24 @@ extern "C" {
 uint32_t cve_abi_version(void) {
     clear_error();
     return 1;
+}
+
+cve_status cve_cosine_similarity(
+    const float* a, const float* b, size_t dimension, float* out_similarity) {
+    clear_error();
+    if (!a || !b || !out_similarity || dimension == 0 ||
+        dimension > std::numeric_limits<size_t>::max() / sizeof(float)) {
+        set_error("cosine similarity requires two non-empty vectors and an output");
+        return CVE_STATUS_INVALID_ARGUMENT;
+    }
+    const auto score = static_cast<float>(cve::compute_cosine_similarity(a, b, dimension));
+    if (!std::isfinite(score)) {
+        set_error("cosine similarity requires finite coordinates");
+        return CVE_STATUS_INVALID_ARGUMENT;
+    }
+    // 음의 영도 양의 영과 같은 동점으로 정렬함
+    *out_similarity = score == 0.0f ? 0.0f : score;
+    return CVE_STATUS_OK;
 }
 
 cve_status cve_index_create_ex(size_t dimension, int metric, void** out_handle) {

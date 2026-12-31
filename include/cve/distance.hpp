@@ -4,7 +4,7 @@
 // 목적: 두 벡터의 거리를 계산하는 함수와 CPU 가속 조건을 설명함
 // 작성자: AI전략팀
 // 작성일: 2026-10-01
-// 수정일: 2026-12-17
+// 수정일: 2026-12-20
 // =============================================================================
 
 #pragma once
@@ -20,6 +20,18 @@ float compute_l2_sq_scalar(const float* a, const float* b, std::size_t dim) noex
 float compute_dot_scalar(const float* a, const float* b, std::size_t dim) noexcept;
 /// 두 벡터의 방향을 비교함 한쪽이라도 길이가 0이면 거리 1을 반환함
 float compute_cosine_scalar(const float* a, const float* b, std::size_t dim) noexcept;
+/// 유한한 두 배열에서 각각 dim개를 읽어 유사도 -1~1을 반환함 영벡터의 유사도는 0임
+double compute_cosine_similarity(const float* a, const float* b, std::size_t dim) noexcept;
+
+namespace detail {
+double cosine_from_sums(double dot, double norm_a, double norm_b) noexcept;
+#if defined(CVE_ENABLE_AVX2)
+double cosine_similarity_avx2(const float* a, const float* b, std::size_t dim) noexcept;
+// 상위 k개에 들어갈 수 없을 때만 참을 반환함 동점과 범위가 불확실한 값은 정밀 계산에 넘김
+bool cosine_distance_exceeds_avx2(
+    const float* a, const float* b, std::size_t dim, float cutoff) noexcept;
+#endif
+} // 내부 함수 영역 끝
 
 #if defined(CVE_ENABLE_AVX2)
 // 아래 세 함수는 위와 같은 값을 여러 좌표씩 계산함

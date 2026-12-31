@@ -5,7 +5,7 @@
 목적: 숫자 세 쌍으로 벡터 검색 원리를 설명하고 C++과 Rust에서 실행하는 방법을 안내함
 작성자: AI전략팀
 작성일: 2026-10-01
-수정일: 2026-12-19
+수정일: 2026-12-20
 =============================================================================
 -->
 
@@ -98,6 +98,8 @@ c++ -std=c++20 -Iinclude build/demo/search.cpp build/demo/libcve_core.a -pthread
 
 - `[1, 0]`과 `[2, 0]`은 방향이 같아 코사인 거리는 0이고 제곱 거리는 1임
 - 모든 숫자가 0인 벡터는 방향이 없으므로 엔진에서 코사인 거리를 1로 정함
+- 코사인 거리는 원본 좌표를 `double`로 승격해 계산한 뒤 `float`로 반환함 AVX2에서는 상위 후보에 들 수 없는 행만 먼저 걸러냄
+- 유사도가 0에 가까운 두 벡터의 부호를 구별하려면 C의 `cve_cosine_similarity` 또는 Rust의 `cosine_similarity`로 직접 비교함 거리 1 근처에서 반올림한 뒤 1에서 빼면 작은 점수가 사라질 수 있음
 - 색인에 넣는 벡터와 질의는 차원이 같아야 하며 `NaN`과 무한대는 거부함
 
 ## 코드 따라 읽기
@@ -130,7 +132,7 @@ c++ -std=c++20 -Iinclude build/demo/search.cpp build/demo/libcve_core.a -pthread
 | C++ | CMake의 `cve_core`를 연결하고 `cve::IndexFlat`을 사용함 |
 | Rust | [Rust 사용 안내](rust/README.md)에 따라 `Index`를 사용함 빌드할 때 C++ 엔진도 함께 포함함 |
 | C와 Python | `cve_shared`를 불러 [C 함수](include/cve/c_api.h)를 호출함 `cve_abi_version()`으로 호출 규격 버전 1을 확인함 |
-| `kproject` | `feature-rank`는 특성 번호로, `embedding-rank`는 이미 계산한 벡터로 후보의 순위를 정함 |
+| [`kproject` 준비·확인](rust/README.md#공통-순위-도구) | `feature-rank`는 특성 번호로, `embedding-rank`는 이미 계산한 벡터로 후보의 순위를 정함 |
 
 `local-vllm`은 기본적으로 형제 폴더인 `vector-engine/build`에서 공유 라이브러리를 찾음
 위 예제처럼 다른 위치에 빌드했다면 Linux에서 다음과 같이 절대 경로를 지정한 셸에서 앱을 시작함
@@ -149,11 +151,13 @@ C에서 호출할 때는 상태 코드를 먼저 확인함 오류 설명은 같�
 ```bash
 ./build/demo/cve_benchmarks
 ./build/demo/cve_search_benchmark 10000 256 128 10 4
+./build/demo/cve_search_benchmark 4096 384 32 10 2 5 cosine
 ```
 
 첫 명령은 거리 계산 시간만 비교함
-둘째 명령의 인자는 순서대로 벡터 수, 차원, 질의 수, 최대 결과 수, 스레드 수임
-전체 정렬과 결과가 일치하는지 먼저 확인하고 초당 질의 수와 지연 시간을 비교함
+검색 측정 인자는 순서대로 벡터 수, 차원, 질의 수, 최대 결과 수, 스레드 수, 반복 수, 거리 기준임
+반복 수 기본값은 1이며 거리 기준은 `l2`가 기본값임 마지막 예제는 코사인 거리로 5회 반복함
+전수 비교로 구한 상위 결과와 순차·일괄 검색의 ID 순서와 점수를 대조하며 초당 질의 수와 지연 시간을 측정함
 `p95`는 질의의 약 95%가 해당 시간 이내에 끝났다는 의미임
 
 CPU와 운영체제가 가속 기능을 지원하지 않으면 한 좌표씩 계산함

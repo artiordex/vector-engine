@@ -4,7 +4,7 @@
 // 목적: 전체 정렬과 검색 순서가 일치하는지 확인하고 순차 검색과 병렬 검색의 처리량을 비교함
 // 작성자: AI전략팀
 // 작성일: 2026-10-02
-// 수정일: 2026-12-17
+// 수정일: 2026-12-20
 // =============================================================================
 
 #include "cve/index_flat.hpp"
@@ -73,6 +73,18 @@ double squared_l2(const float* query, const float* vector, std::size_t dimension
     return score;
 }
 
+double cosine_distance(const float* query, const float* vector, std::size_t dimension) {
+    double dot = 0.0, norm_q = 0.0, norm_v = 0.0;
+    for (std::size_t i = 0; i < dimension; ++i) {
+        const double x = query[i], y = vector[i];
+        dot += x * y;
+        norm_q += x * x;
+        norm_v += y * y;
+    }
+    if (norm_q == 0.0 || norm_v == 0.0) return 1.0;
+    return 1.0 - std::clamp(dot / (std::sqrt(norm_q) * std::sqrt(norm_v)), -1.0, 1.0);
+}
+
 bool check_results(const std::vector<ReferenceResult>& reference,
                    const std::vector<cve::SearchResult>& serial,
                    const std::vector<cve::SearchResult>& batch,
@@ -110,9 +122,10 @@ bool check_results(const std::vector<ReferenceResult>& reference,
 
 int main(int argc, char** argv) {
     try {
-        if (argc > 7) {
+        const std::string_view metric = argc > 7 ? argv[7] : "l2";
+        if (argc > 8 || (metric != "l2" && metric != "cosine")) {
             throw std::invalid_argument("usage: cve_search_benchmark [rows [dimension [queries "
-                                        "[top_k [workers [repeats]]]]]]");
+                                        "[top_k [workers [repeats [l2|cosine]]]]]]]");
         }
         const std::size_t rows = parse_size(argc > 1 ? argv[1] : nullptr, 2048);
         const std::size_t dimension = parse_size(argc > 2 ? argv[2] : nullptr, 128);
@@ -135,7 +148,8 @@ int main(int argc, char** argv) {
         for (float& value : vectors) value = distribution(rng);
         for (float& value : queries) value = distribution(rng);
 
-        cve::IndexFlat index(dimension, cve::MetricType::L2);
+        const auto distance = metric == "cosine" ? cosine_distance : squared_l2;
+        cve::IndexFlat index(dimension, metric == "cosine" ? cve::MetricType::Cosine : cve::MetricType::L2);
         index.add_batch(vectors.data(), rows);
 
         const std::size_t k = std::min(top_k, rows);
@@ -145,10 +159,16 @@ int main(int argc, char** argv) {
             for (std::size_t q = 0; q < query_count; ++q) {
                 const float* query = queries.data() + q * dimension;
                 for (std::size_t row = 0; row < rows; ++row) {
-                    candidates[row] = {squared_l2(query, vectors.data() + row * dimension, dimension),
+                    candidates[row] = {distance(query, vectors.data() + row * dimension, dimension),
                                        static_cast<cve::VectorId>(row)};
                 }
-                std::partial_sort(candidates.begin(), candidates.begin() + k, candidates.end());
+                // 코사인 동점은 외부에 반환하는 float 거리로 판정하고 오차 비교에는 원래 double을 남김
+                const auto compare = [&](const ReferenceResult& a, const ReferenceResult& b) {
+                    if (metric != "cosine") return a < b;
+                    return std::pair{static_cast<float>(a.first), a.second} <
+                           std::pair{static_cast<float>(b.first), b.second};
+                };
+                std::partial_sort(candidates.begin(), candidates.begin() + k, candidates.end(), compare);
                 reference[q].assign(candidates.begin(), candidates.begin() + k);
             }
         }
@@ -197,6 +217,7 @@ int main(int argc, char** argv) {
         const auto serial = summarize(serial_ms, query_count);
         const auto batch = summarize(batch_ms, query_count);
         std::cout << "IndexFlat exact-search benchmark\n"
+                  << "metric=" << metric << '\n'
                   << "vectors=" << rows << " dimension=" << dimension
                   << " queries=" << query_count << " top_k=" << top_k << " repeats=" << repeats << '\n'
                   << "vector_payload_mib=" << std::fixed << std::setprecision(2)

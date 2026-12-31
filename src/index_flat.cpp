@@ -4,7 +4,7 @@
 // 목적: 검색할 벡터를 관리하고 가까운 순서로 찾으며 색인을 저장하고 복원함
 // 작성자: AI전략팀
 // 작성일: 2026-10-01
-// 수정일: 2026-12-18
+// 수정일: 2026-12-20
 // =============================================================================
 
 #include "cve/index_flat.hpp"
@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -436,6 +437,14 @@ std::vector<SearchResult> IndexFlat::search(const float* query, std::size_t top_
         throw std::invalid_argument("unknown data kind in search filter");
     }
     validate_finite(query, dimension_, "query");
+    // 반환할 행이 없어도 잘못된 검색 범위를 거부함 오름차순이면 마지막 ID만 경계와 비교하면 됨
+    if (filter.allowed_ids) {
+        const auto ids = *filter.allowed_ids;
+        if ((!ids.empty() && ids.back() >= active_.size()) ||
+            std::adjacent_find(ids.begin(), ids.end(), std::greater_equal<>{}) != ids.end()) {
+            throw std::invalid_argument("allowed ids must be strictly increasing and in range");
+        }
+    }
     std::vector<SearchResult> results;
     if (top_k == 0 || live_count_ == 0) return results;
 
@@ -445,14 +454,21 @@ std::vector<SearchResult> IndexFlat::search(const float* query, std::size_t top_
     std::priority_queue<SearchResult> max_heap;
     const float* raw = store_.raw_data();
     const auto count = filter.allowed_ids ? filter.allowed_ids->size() : active_.size();
+#if defined(CVE_ENABLE_AVX2)
+    const bool screen_cosine = metric_ == MetricType::Cosine && avx2_runtime_supported();
+#endif
     for (std::size_t pos = 0; pos < count; ++pos) {
         const auto i = filter.allowed_ids ? (*filter.allowed_ids)[pos] : pos;
-        if (i >= active_.size() ||
-            (filter.allowed_ids && pos && (*filter.allowed_ids)[pos - 1] >= i)) {
-            throw std::invalid_argument("allowed ids must be strictly increasing and in range");
-        }
         if (active_[i] == 0 || !matches_filter(static_cast<VectorId>(i), filter)) continue;
-        const float score = compute_distance(metric_, query, raw + i * dimension_, dimension_);
+        const float* row = raw + i * dimension_;
+#if defined(CVE_ENABLE_AVX2)
+        // 빠른 계산은 순위 밖의 행을 거르는 데만 사용함 힙에 들어가는 거리는 항상 정밀하게 계산함
+        if (screen_cosine && max_heap.size() == actual_k &&
+            detail::cosine_distance_exceeds_avx2(query, row, dimension_, max_heap.top().score)) {
+            continue;
+        }
+#endif
+        const float score = compute_distance(metric_, query, row, dimension_);
         if (!std::isfinite(score)) {
             throw std::overflow_error("distance computation produced a non-finite score");
         }

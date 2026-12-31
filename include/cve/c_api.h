@@ -4,7 +4,7 @@
 // 목적: C와 다른 언어에서 벡터 검색 엔진을 호출하는 방법을 정의함
 // 작성자: AI전략팀
 // 작성일: 2026-10-02
-// 수정일: 2026-12-18
+// 수정일: 2026-12-20
 // =============================================================================
 
 #ifndef CVE_C_API_H
@@ -83,6 +83,10 @@ typedef struct cve_vector_metadata_output {
 
 /// C 함수 호출 규격의 버전을 반환함 현재 버전은 1임
 CVE_API uint32_t cve_abi_version(void);
+/// 유한한 좌표가 dimension개인 두 배열의 코사인 유사도 -1~1을 계산함
+/// 차원은 1 이상이며 영벡터의 유사도는 0임 성공할 때만 out_similarity에 기록함
+CVE_API cve_status cve_cosine_similarity(
+    const float* a, const float* b, size_t dimension, float* out_similarity);
 /// 차원이 1 이상인 빈 색인을 만들어 out_handle에 기록함 거리 기준은 0이 제곱 거리, 1이 코사인 거리, 2가 음의 내적임
 CVE_API cve_status cve_index_create_ex(size_t dimension, int metric, void** out_handle);
 /// 저장 파일을 검사해 색인을 복원하고 새 핸들을 out_handle에 기록함

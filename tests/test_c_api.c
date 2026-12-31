@@ -4,7 +4,7 @@
 // 목적: C 호출에서 잘못된 입력과 작은 출력 공간을 처리하고 파일을 복원하는지 검증함
 // 작성자: AI전략팀
 // 작성일: 2026-10-02
-// 수정일: 2026-12-18
+// 수정일: 2026-12-20
 // =============================================================================
 
 #if !defined(_WIN32)
@@ -140,8 +140,22 @@ int main(void) {
     float distances[4] = {NAN, NAN, NAN, NAN};
 
     CHECK(cve_abi_version() == 1);
+    const float nearly_orthogonal[] = {-1e-9f, 1.0f};
+    float similarity = 7.0f;
+    CHECK(cve_cosine_similarity(query, NULL, 2, &similarity) == CVE_STATUS_INVALID_ARGUMENT);
+    CHECK(cve_cosine_similarity(query, vectors, 2, NULL) == CVE_STATUS_INVALID_ARGUMENT);
+    CHECK(cve_cosine_similarity(query, vectors, 0, &similarity) == CVE_STATUS_INVALID_ARGUMENT);
+    CHECK(cve_cosine_similarity(query, vectors, SIZE_MAX, &similarity) == CVE_STATUS_INVALID_ARGUMENT);
+    CHECK(similarity == 7.0f);
+    CHECK(cve_cosine_similarity(query, nearly_orthogonal, 2, &similarity) == CVE_STATUS_OK);
+    CHECK(similarity == -1e-9f);
+    CHECK(cve_cosine_similarity(query, vectors, 2, &similarity) == CVE_STATUS_OK);
+    CHECK(similarity == 0.0f);
     CHECK(cve_index_create_ex(2, 0, &index) == CVE_STATUS_OK);
     CHECK(index != NULL);
+    const uint32_t missing_id = 0;
+    CHECK(cve_index_search_subset(index, query, 2, 1, &missing_id, 1, ids, distances, 1, &count)
+          == CVE_STATUS_INVALID_ARGUMENT && count == 0);
     CHECK(cve_index_add_batch(index, vectors, 3, 2, &first_id) == CVE_STATUS_OK);
     CHECK(first_id == 0);
 
@@ -162,6 +176,10 @@ int main(void) {
               == CVE_STATUS_OK && count == 0);
         CHECK(cve_index_search_subset(index, query, 2, 1, repeated, 2, ids, distances, 1, &count)
               == CVE_STATUS_INVALID_ARGUMENT && count == 0);
+        CHECK(cve_index_search_subset(index, query, 2, 0, repeated, 2, ids, distances, 0, &count)
+              == CVE_STATUS_INVALID_ARGUMENT && count == 0);
+        CHECK(cve_index_search_subset(index, query, 2, 0, allowed, 2, NULL, NULL, 0, &count)
+              == CVE_STATUS_OK && count == 0);
         const float queries[] = {0.1f, 0.0f, 1.9f, 0.0f};
         uint32_t batch_ids[2] = {UINT32_MAX, UINT32_MAX};
         float batch_distances[2] = {NAN, NAN};
@@ -178,6 +196,11 @@ int main(void) {
     for (size_t i = 0; i < sizeof(non_finite_values) / sizeof(non_finite_values[0]); ++i) {
         const float invalid_batch[] = {3.0f, 0.0f, non_finite_values[i], 0.0f};
         const float* invalid_vector = invalid_batch + 2;
+        similarity = 7.0f;
+        CHECK(cve_cosine_similarity(invalid_vector, query, 2, &similarity)
+              == CVE_STATUS_INVALID_ARGUMENT && similarity == 7.0f);
+        CHECK(cve_cosine_similarity(vectors, invalid_vector, 2, &similarity)
+              == CVE_STATUS_INVALID_ARGUMENT && similarity == 7.0f);
         uint32_t new_id = UINT32_MAX;
         CHECK(cve_index_add_ex(index, invalid_vector, 2, &new_id)
               == CVE_STATUS_INVALID_ARGUMENT);

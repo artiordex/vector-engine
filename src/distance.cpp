@@ -4,11 +4,12 @@
 // 목적: 두 벡터의 점수를 계산하고 실행 환경에 맞는 계산 방식을 선택함
 // 작성자: AI전략팀
 // 작성일: 2026-10-01
-// 수정일: 2026-12-17
+// 수정일: 2026-12-20
 // =============================================================================
 
 #include "cve/distance.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -33,22 +34,35 @@ float compute_dot_scalar(const float* a, const float* b, std::size_t dim) noexce
     return sum;
 }
 
-float compute_cosine_scalar(const float* a, const float* b, std::size_t dim) noexcept {
-    float dot = 0.0f;
-    float norm_a = 0.0f;
-    float norm_b = 0.0f;
+double detail::cosine_from_sums(double dot, double norm_a, double norm_b) noexcept {
+    // float 좌표의 제곱과 두 제곱합의 곱은 double 범위 안임 같은 벡터의 두 길이를 따로 반올림하지 않음
+    const double denominator = std::sqrt(norm_a * norm_b);
+    if (denominator == 0.0) return 0.0;
+    return std::clamp(dot / denominator, -1.0, 1.0);
+}
+
+static double cosine_similarity_scalar(const float* a, const float* b, std::size_t dim) noexcept {
+    double dot = 0.0;
+    double norm_a = 0.0;
+    double norm_b = 0.0;
     for (std::size_t i = 0; i < dim; ++i) {
-        dot += a[i] * b[i];
-        norm_a += a[i] * a[i];
-        norm_b += b[i] * b[i];
+        const double x = a[i], y = b[i];
+        dot += x * y;
+        norm_a += x * x;
+        norm_b += y * y;
     }
-    // 길이가 0이면 방향을 정할 수 없어 이 엔진에서는 코사인 거리를 1로 처리함
-    if (norm_a <= 0.0f || norm_b <= 0.0f) return 1.0f;
-    float similarity = dot / (std::sqrt(norm_a) * std::sqrt(norm_b));
-    // 반올림 오차로 유사도가 -1에서 1 사이를 벗어나지 않도록 조정함
-    if (similarity > 1.0f) similarity = 1.0f;
-    if (similarity < -1.0f) similarity = -1.0f;
-    return 1.0f - similarity;
+    return detail::cosine_from_sums(dot, norm_a, norm_b);
+}
+
+float compute_cosine_scalar(const float* a, const float* b, std::size_t dim) noexcept {
+    return static_cast<float>(1.0 - cosine_similarity_scalar(a, b, dim));
+}
+
+double compute_cosine_similarity(const float* a, const float* b, std::size_t dim) noexcept {
+#if defined(CVE_ENABLE_AVX2)
+    if (avx2_runtime_supported()) return detail::cosine_similarity_avx2(a, b, dim);
+#endif
+    return cosine_similarity_scalar(a, b, dim);
 }
 
 bool avx2_runtime_supported() noexcept {

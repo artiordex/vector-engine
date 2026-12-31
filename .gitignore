@@ -11,6 +11,9 @@ CMakeCache.txt
 cmake_install.cmake
 Makefile
 
+# Cargo 빌드 산출물
+rust/target/
+
 # 컴파일 산출물 및 바이너리
 *.o
 *.obj
